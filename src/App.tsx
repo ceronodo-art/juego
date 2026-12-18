@@ -1,12 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Engine, type HudData, type Quality } from "./game/engine";
+import type { Engine, HudData, Quality, BenchReport } from "./game/engine";
+import type { PerfStats } from "./game/perf";
 
 type Phase = "select" | "loading" | "ready" | "playing" | "paused" | "error";
 
 const QUALITIES: { id: Quality; name: string; desc: string }[] = [
-  { id: "low", name: "BÁSICO", desc: "Para equipos modestos · sin sombras · 480 m de vista" },
-  { id: "medium", name: "EQUILIBRADO", desc: "Sombras suaves · 800 m de vista" },
-  { id: "high", name: "CINEMÁTICO", desc: "Sombras 2K · bloom · antialias · 1250 m de vista" },
+  { id: "auto", name: "AUTOMÁTICO", desc: "Mide el frame-time real y ajusta resolución, bloom, sombras y detalle con histéresis" },
+  { id: "low", name: "BÁSICO", desc: "Sin sombras de mapa · 480 m · sin bloom" },
+  { id: "medium", name: "EQUILIBRADO", desc: "Sombras 1K cacheadas · MSAA×2 · bloom ligero · 800 m" },
+  { id: "high", name: "CINEMÁTICO", desc: "Sombras 2K · MSAA×4 · bloom · haces de luz · 1250 m" },
+  { id: "ultra", name: "ULTRA", desc: "Sombras ampliadas · máximo detalle cercano · 1500 m" },
 ];
 
 const CONTROLS: [string, string][] = [
@@ -20,7 +23,8 @@ const CONTROLS: [string, string][] = [
   ["C al caer", "Voltereta (evita el golpe)"],
   ["V", "Cámara 1ª / 3ª persona"],
   ["T", "Cambiar hora del día"],
-  ["M", "Silenciar música"],
+  ["M", "Silenciar · − / + volumen"],
+  ["F3", "Panel de rendimiento"],
   ["R", "Volver a un punto seguro (2 veces = inicio)"],
 ];
 
@@ -56,22 +60,26 @@ export default function App() {
   const hostRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<Engine | null>(null);
   const [phase, setPhase] = useState<Phase>("select");
-  const [quality, setQuality] = useState<Quality>(() => {
-    const c = navigator.hardwareConcurrency || 4;
-    return c <= 4 ? "low" : c >= 10 ? "high" : "medium";
-  });
+  const [quality, setQuality] = useState<Quality>("auto");
+  const [prog, setProg] = useState({ f: 0, label: "" });
+  const [perfOn, setPerfOn] = useState(false);
+  const [perf, setPerf] = useState<PerfStats | null>(null);
+  const [bench, setBench] = useState<BenchReport | "running" | null>(null);
   const [hud, setHud] = useState<HudData | null>(null);
   const [toast, setToast] = useState<{ title: string; sub?: string; id: number } | null>(null);
   const [help, setHelp] = useState(true);
   const [err, setErr] = useState("");
   const phaseRef = useRef<Phase>(phase);
   phaseRef.current = phase;
+  const perfOnRef = useRef(false);
+  perfOnRef.current = perfOn;
   const started = useRef(false);
 
   const load = useCallback(async () => {
     if (!hostRef.current) return;
     setPhase("loading");
     try {
+      const { Engine } = await import("./game/engine"); // el motor (three.js + sistemas pesados) se carga solo al pulsar "Generar ciudad"
       const eng = new Engine(hostRef.current, quality, {
         onToast: (title, sub) => setToast({ title, sub, id: performance.now() }),
         onLock: (locked) => {
@@ -79,7 +87,9 @@ export default function App() {
           else if (started.current) setPhase("paused");
         },
       });
-      await eng.init();
+      let lastP = 0;
+      await eng.init((f, label) => { const n = performance.now(); if (n - lastP > 60 || f >= 1) { lastP = n; setProg({ f, label }); } });
+      (window as unknown as { __game?: Engine }).__game = eng;
       engineRef.current = eng;
       eng.start();
       setPhase("ready");
@@ -97,7 +107,7 @@ export default function App() {
   useEffect(() => {
     const id = window.setInterval(() => {
       const e = engineRef.current;
-      if (e && (phaseRef.current === "playing" || phaseRef.current === "paused")) setHud({ ...e.hud });
+      if (e && (phaseRef.current === "playing" || phaseRef.current === "paused")) { setHud({ ...e.hud }); if (perfOnRef.current) setPerf({ ...e.stats }); }
     }, 90);
     return () => window.clearInterval(id);
   }, []);
@@ -109,23 +119,29 @@ export default function App() {
   }, [toast]);
 
   useEffect(() => {
-    const k = (e: KeyboardEvent) => { if (e.code === "KeyH" && phaseRef.current === "playing") setHelp((h) => !h); };
+    const k = (e: KeyboardEvent) => {
+      if (e.code === "KeyH" && phaseRef.current === "playing") setHelp((h) => !h);
+      if (e.code === "F3") { e.preventDefault(); setPerfOn((v) => !v); }
+    };
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
   }, []);
 
   useEffect(() => () => { engineRef.current?.dispose(); engineRef.current = null; }, []);
 
+  const runBench = useCallback(async () => {
+    const e = engineRef.current;
+    if (!e) return;
+    setBench("running");
+    const r = await e.benchmark(20, true);
+    setBench(r);
+  }, []);
   const showHud = phase === "playing" || phase === "paused";
   const speedKmh = hud ? Math.round(hud.speed * 3.6) : 0;
 
   return (
     <div className="fixed inset-0 select-none overflow-hidden bg-[#0b0c0e] font-mono text-white">
       <div ref={hostRef} className="absolute inset-0" />
-
-      {/* viñeta y grano */}
-      <div className="pointer-events-none absolute inset-0" style={{ background: "radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,0.55) 100%)" }} />
-      <div className="grain pointer-events-none absolute inset-0 opacity-[0.07] mix-blend-overlay" />
 
       {/* ---------------- HUD ---------------- */}
       {showHud && hud && (
@@ -146,7 +162,7 @@ export default function App() {
             <div className="text-white/50">Miradores</div>
             <div className="text-3xl font-black leading-none text-[#ff6a2b]">{hud.found}<span className="text-white/40">/{hud.total}</span></div>
             <div className="mt-2 text-white/60">{hud.envName}</div>
-            <div className="mt-1 text-[10px] text-white/35">{Math.round(hud.fps)} fps · res {Math.round(hud.res * 100)}%</div>
+            <div className="mt-1 text-[10px] text-white/35">{Math.round(hud.fps)} fps · res {Math.round(hud.res * 100)}% · calidad {hud.step === 0 ? "máx" : `−${hud.step}`} · vol {Math.round(hud.volume * 100)}%</div>
           </div>
 
           <div className="pointer-events-none absolute bottom-6 left-6">
@@ -200,7 +216,7 @@ export default function App() {
 
             {phase === "select" && (
               <>
-                <div className="mt-8 grid gap-3 sm:grid-cols-3">
+                <div className="mt-8 grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
                   {QUALITIES.map((q) => (
                     <button key={q.id} onClick={() => setQuality(q.id)}
                       className={`border-2 p-4 text-left transition ${quality === q.id ? "border-[#ff6a2b] bg-[#ff6a2b]/10" : "border-white/20 hover:border-white/50"}`}>
@@ -212,13 +228,14 @@ export default function App() {
                 <button onClick={load} className="mt-6 w-full bg-[#ff6a2b] py-4 text-lg font-black uppercase tracking-[0.4em] text-black transition hover:bg-[#ff8247] sm:w-auto sm:px-14">
                   Generar ciudad
                 </button>
-                <div className="mt-3 text-[11px] text-white/35">Resolución adaptable automática: si tu equipo va justo, el juego baja la resolución solo para mantener la fluidez.</div>
+                <div className="mt-3 text-[11px] text-white/35">Resolución dinámica con histéresis en todos los niveles; «Automático» además degrada primero lo menos visible (rayos de luz, bloom, detalle lejano) y recupera calidad cuando hay margen.</div>
               </>
             )}
             {phase === "loading" && (
               <div className="mt-10">
-                <div className="text-sm uppercase tracking-[0.4em] text-white/70">Vertiendo hormigón…</div>
-                <div className="mt-3 h-1 w-full overflow-hidden bg-white/10"><div className="loadbar h-full w-1/3 bg-[#ff6a2b]" /></div>
+                <div className="flex items-baseline justify-between text-sm uppercase tracking-[0.4em] text-white/70"><span>{prog.label || "Preparando"}…</span><span className="tabular-nums text-[#ff6a2b]">{Math.round(prog.f * 100)}%</span></div>
+                <div className="mt-3 h-1 w-full overflow-hidden bg-white/10"><div className="h-full bg-[#ff6a2b] transition-[width] duration-100" style={{ width: `${Math.max(2, prog.f * 100)}%` }} /></div>
+                <div className="mt-2 text-[11px] text-white/35">Generación procedural determinista en porciones de ~9 ms · progreso real, sin descargar geometría.</div>
               </div>
             )}
             {phase === "error" && (
@@ -247,6 +264,37 @@ export default function App() {
             <div className="mt-6 inline-block bg-[#ff6a2b] px-10 py-3 text-base font-black uppercase tracking-[0.4em] text-black">Clic para jugar</div>
             <div className="mt-3 text-[11px] text-white/45">Usa auriculares: el sonido es espacial. Un haz de luz naranja marca el mirador más cercano.</div>
           </div>
+        </div>
+      )}
+      {/* ---------------- Panel de rendimiento (F3) ---------------- */}
+      {perfOn && perf && (
+        <div className="pointer-events-none absolute left-3 top-3 w-[300px] border border-white/20 bg-black/65 p-2 text-[10.5px] leading-[1.45] tabular-nums text-white/85">
+          <div className="mb-1 text-[#ff9a3c]">RENDIMIENTO · {perf.renderer.slice(0, 34)}</div>
+          <div>fps {perf.fps.toFixed(0)} · frame p50 {perf.ft50.toFixed(1)} · p95 {perf.ft95.toFixed(1)} · p99 {perf.ft99.toFixed(1)} ms</div>
+          <div>CPU hilo principal p50 {perf.cpu50.toFixed(2)} · p95 {perf.cpu95.toFixed(2)} ms</div>
+          <div>GPU {perf.gpuSupported ? `${perf.gpuMs.toFixed(2)} ms (timer query)` : "n/d (sin EXT_disjoint_timer_query)"}</div>
+          <div>draw calls {perf.calls.toFixed(0)} · tris {(perf.tris / 1000).toFixed(0)}k · subida {perf.uploadKB.toFixed(2)} KB/frame</div>
+          <div>chunks {perf.chunksVisible}/{perf.chunksTotal} (ocultos {perf.chunksOccluded}) · sombras redibujadas {perf.shadowUpdates}</div>
+          <div>res {Math.round(perf.res * 100)}% · escalón {perf.step} · geom {perf.geoms} · tex {perf.textures} · prog {perf.programs}</div>
+          <div>heap JS {perf.heapMB ? perf.heapMB.toFixed(0) + " MB" : "n/d"} · WebGPU {perf.webgpu ? "disponible (no usado)" : "no"}</div>
+        </div>
+      )}
+      {(phase === "ready" || phase === "paused") && (
+        <div className="absolute right-4 top-4 z-10 flex flex-col items-end gap-2 text-xs">
+          <button onClick={(e) => { e.stopPropagation(); runBench(); }} disabled={bench === "running"} className="border border-white/40 bg-black/50 px-3 py-1 uppercase tracking-widest hover:bg-white/10 disabled:opacity-50">
+            {bench === "running" ? "Benchmark en curso (20 s)…" : "Benchmark determinista 20 s"}
+          </button>
+          {bench && bench !== "running" && (
+            <div onClick={(e) => e.stopPropagation()} className="w-[340px] border border-white/25 bg-black/75 p-2 text-[10.5px] leading-[1.5] tabular-nums">
+              <div className="text-[#ff9a3c]">RESULTADO · {bench.renderer.slice(0, 30)}</div>
+              <div>{bench.frames} frames · {bench.fpsAvg.toFixed(1)} fps medios</div>
+              <div>frame p50 {bench.ft50.toFixed(1)} · p95 {bench.ft95.toFixed(1)} · p99 {bench.ft99.toFixed(1)} ms</div>
+              <div>CPU p50 {bench.cpu50.toFixed(2)} · p95 {bench.cpu95.toFixed(2)} ms · GPU {bench.gpuSupported ? bench.gpuMs.toFixed(2) + " ms" : "n/d"}</div>
+              <div>draw calls {bench.calls.toFixed(0)} (máx {bench.callsMax}) · tris {(bench.tris / 1000).toFixed(0)}k</div>
+              <div>subida CPU→GPU {bench.uploadKB.toFixed(2)} KB/frame · sombras redibujadas {bench.shadowUpdates}</div>
+              <div>heap {bench.heapMB.toFixed(0)} MB (Δ {bench.heapGrowMB.toFixed(1)} MB) · res final {Math.round(bench.res * 100)}%</div>
+            </div>
+          )}
         </div>
       )}
     </div>

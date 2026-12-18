@@ -1,15 +1,17 @@
 import * as THREE from "three";
 import { mulberry32, hash2, vnoise, clamp } from "./rng";
-import { MAP_HALF, PITCH, BLOCKS, makeConcrete, makeFoliage, makeBeamMaterial } from "./materials";
+import { MAP_HALF, PITCH, BLOCKS, makeConcrete, makeFoliage, makeBeamMaterial, makeEmissive } from "./materials";
+import { withAtmos } from "./atmosphere";
+import { makeTraffic, makeSkyline, makeLampGlow } from "./cityfx";
 
 type RGB = [number, number, number];
 interface Inst { x: number; y: number; z: number; sx: number; sy: number; sz: number; r: number; g: number; b: number; st: number }
-interface BoxOpts { c?: RGB; st?: number; col?: boolean; em?: boolean; far?: boolean }
+interface BoxOpts { c?: RGB; st?: number; col?: boolean; em?: boolean; far?: boolean; det?: boolean }
 interface Rect { x0: number; x1: number; z0: number; z1: number; cx: number; cz: number; w: number; d: number }
 type Rng = () => number;
 
-const CH = 240; // tamaño de chunk de render
-const NCH = 11;
+const CH = 120; // tamaño de chunk de render (más fino = culling más ajustado)
+const NCH = 21;
 const CH_ORG = -MAP_HALF - 60;
 const CS = 24; // celda del hash de colisión
 const C_ORG = -1400;
@@ -39,6 +41,9 @@ class Builder {
   solid = new Map<number, Inst[]>();
   emis = new Map<number, Inst[]>();
   foli = new Map<number, Inst[]>();
+  det = new Map<number, Inst[]>();
+  lines = new Map<number, number[]>();
+  lamps: number[] = [];
   cb: number[] = [];
   static key(x: number, z: number, far?: boolean) {
     if (far) return -1;
@@ -57,12 +62,18 @@ class Builder {
     const c = o.c ?? [1, 1, 1];
     const i: Inst = { x: (x0 + x1) / 2, y: (y0 + y1) / 2, z: (z0 + z1) / 2, sx, sy, sz, r: c[0], g: c[1], b: c[2], st: o.st ?? 0 };
     const key = Builder.key(i.x, i.z, o.far);
-    this.push(o.em ? this.emis : this.solid, key, i);
-    if (o.col !== false && !o.em && !o.far) this.cb.push(x0, y0, z0, x1, y1, z1);
+    this.push(o.em ? this.emis : o.det ? this.det : this.solid, key, i);
+    if (o.col !== false && !o.em && !o.far && !o.det) this.cb.push(x0, y0, z0, x1, y1, z1);
   }
   // caja por centro/tamaño
   cbx(cx: number, cz: number, w: number, d: number, y0: number, y1: number, o: BoxOpts = {}) {
     this.box(cx - w / 2, y0, cz - d / 2, cx + w / 2, y1, cz + d / 2, o);
+  }
+  seg(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) {
+    const key = Builder.key((x0 + x1) / 2, (z0 + z1) / 2);
+    let a = this.lines.get(key);
+    if (!a) { a = []; this.lines.set(key, a); }
+    a.push(x0, y0, z0, x1, y1, z1);
   }
   blob(x: number, y: number, z: number, sx: number, sy: number, sz: number, c: RGB) {
     this.push(this.foli, Builder.key(x, z), { x, y, z, sx, sy, sz, r: c[0], g: c[1], b: c[2], st: 0 });
@@ -176,6 +187,14 @@ function roofDetails(b: Builder, x0: number, z0: number, x1: number, z1: number,
   }
 }
 
+const GS = 6; // celda del mapa de alturas para oclusión
+const GO = -MAP_HALF - 120;
+interface Chunk {
+  cx: number; cz: number; far: boolean; sphere: THREE.Sphere;
+  solid: THREE.InstancedMesh | null; emis: THREE.InstancedMesh | null; foli: THREE.InstancedMesh | null; det: THREE.InstancedMesh | null; lines: THREE.LineSegments | null;
+  lod: number; occN: number; lastF: number; tall: boolean; gx0: number; gz0: number; gx1: number; gz1: number; shown: boolean;
+}
+
 export class World {
   group = new THREE.Group();
   beacons: Beacon[] = [];
@@ -188,7 +207,7 @@ export class World {
   private cells: number[][] = [];
   private stamp!: Int32Array;
   private stampId = 0;
-  private chunks: { c: THREE.Vector3; meshes: THREE.InstancedMesh[]; far: boolean }[] = [];
+  private chunks: Chunk[] = [];
   private shafts: { cx: number; cz: number; w: number; d: number; H: number }[] = [];
   private terraces = new Map<string, { cells: { x0: number; x1: number; z0: number; z1: number; h: number }[][] }>();
   private low: boolean;
@@ -199,22 +218,55 @@ export class World {
     this.shadows = shadows;
   }
 
-  build() {
+  stats = { chunks: 0, visible: 0, occluded: 0, boxes: 0, detail: 0, instances: 0 };
+  fx!: { traffic: THREE.Points; skyline: THREE.InstancedMesh; glow: THREE.InstancedMesh | null };
+  private sliceT = 0;
+  private async slice(report?: (f: number, label: string) => void, f = 0, label = "") {
+    if (performance.now() - this.sliceT > 9) {
+      report?.(f, label);
+      await new Promise<void>((r) => setTimeout(r, 0));
+      this.sliceT = performance.now();
+    }
+  }
+
+  /** Generación determinista y PROGRESIVA: cede el hilo cada ~9 ms para que la UI/pantalla de carga siga viva. */
+  async build(report?: (f: number, label: string) => void) {
+    this.sliceT = performance.now();
     const b = new Builder();
     const rng0 = mulberry32(20241);
     const types = this.planBlocks(rng0);
     for (let bi = 0; bi < BLOCKS; bi++) {
-      for (let bj = 0; bj < BLOCKS; bj++) this.genBlock(b, bi, bj, types[bi][bj]);
+      for (let bj = 0; bj < BLOCKS; bj++) {
+        this.genBlock(b, bi, bj, types[bi][bj]);
+        await this.slice(report, ((bi * BLOCKS + bj) / (BLOCKS * BLOCKS)) * 0.55, "Vertiendo hormigón");
+      }
     }
+    report?.(0.56, "Puentes y viaductos");
     this.genBridges(b, rng0);
     this.genRoads(b, mulberry32(777));
+    await this.slice(report, 0.6, "Calzadas");
     this.genViaducts(b, mulberry32(4242));
     this.genBoundary(b, mulberry32(99));
+    await this.slice(report, 0.64, "Rótulos");
     this.genSigns(mulberry32(31337));
+    await this.slice(report, 0.68, "Detalle urbano");
+    this.genDetail(b);
+    await this.slice(report, 0.74, "Servicios urbanos");
+    this.genUtilities(b);
+    await this.slice(report, 0.8, "Mallas instanciadas");
     this.createMeshes(b);
+    await this.slice(report, 0.88, "Colisión");
     this.buildCollision(b.cb);
+    this.buildOcclusion(b.cb);
+    await this.slice(report, 0.94, "Ciudad lejana");
     this.makeBeaconMeshes();
     this.makeFarProps();
+    this.group.add(makeSkyline());
+    this.fx = { traffic: makeTraffic(), skyline: this.group.children[this.group.children.length - 1] as THREE.InstancedMesh, glow: null };
+    this.group.add(this.fx.traffic);
+    if (b.lamps.length) { this.fx.glow = makeLampGlow(new Float32Array(b.lamps)); this.group.add(this.fx.glow); }
+    this.stats.boxes = this.nBoxes;
+    report?.(1, "Listo");
   }
 
   // ----------------------------------------------------------------- planificación
@@ -766,16 +818,140 @@ export class World {
     });
   }
 
+  // ----------------------------------------------------------------- detalle cercano (instanciado, sin colisión)
+  private genDetail(b: Builder) {
+    const cb = b.cb, n = cb.length / 6;
+    const H = (i: number, k: number) => hash2(i, k, 9091);
+    const GREY: RGB = [0.62, 0.64, 0.66], DARK: RGB = [0.2, 0.21, 0.23], RUST: RGB = [0.55, 0.28, 0.16], WHITE: RGB = [0.85, 0.85, 0.82];
+    const D = { det: true } as const;
+    for (let i = 0; i < n; i++) {
+      const o = i * 6;
+      const x0 = cb[o], y0 = cb[o + 1], z0 = cb[o + 2], x1 = cb[o + 3], y1 = cb[o + 4], z1 = cb[o + 5];
+      const sx = x1 - x0, sz = z1 - z0, sy = y1 - y0, top = y1;
+      if (y0 > 0.5 || top < 7 || sx < 5 || sz < 5) continue;
+      if (sx >= 6 && sz >= 6) {
+        if (H(i, 0) < 0.6) {
+          const k = 1 + ((H(i, 1) * 3) | 0);
+          for (let j = 0; j < k; j++) {
+            const px = x0 + 1.2 + (sx - 4.4) * H(i, 2 + j), pz = z0 + 1.2 + (sz - 3.6) * H(i, 6 + j), hh = 0.9 + 0.7 * H(i, 10 + j);
+            b.box(px, top, pz, px + 2.0, top + hh, pz + 1.2, { c: GREY, ...D });
+            b.box(px + 0.35, top + hh, pz + 0.2, px + 1.65, top + hh + 0.08, pz + 1.0, { c: DARK, ...D });
+          }
+        }
+        if (H(i, 14) < 0.3) {
+          const pz = z0 + 0.8 + (sz - 1.6) * H(i, 15);
+          b.box(x0 + 0.8, top + 0.5, pz, x1 - 0.8, top + 0.7, pz + 0.2, { c: RUST, ...D });
+          for (let x = x0 + 1; x < x1 - 1; x += 4.5) b.box(x, top, pz, x + 0.15, top + 0.5, pz + 0.2, { c: DARK, ...D });
+        }
+        if (H(i, 16) < 0.2) {
+          const px = x0 + 1 + (sx - 2) * H(i, 17), pz = z0 + 1 + (sz - 2) * H(i, 18), hg = 6 + 10 * H(i, 19);
+          b.box(px, top, pz, px + 0.14, top + hg, pz + 0.14, { c: DARK, ...D });
+          for (let k = 1; k <= 3; k++) b.box(px - 0.7, top + hg * (0.3 + 0.2 * k), pz + 0.04, px + 0.84, top + hg * (0.3 + 0.2 * k) + 0.05, pz + 0.1, { c: DARK, ...D });
+          b.box(px - 0.03, top + hg, pz - 0.03, px + 0.17, top + hg + 0.2, pz + 0.17, { em: true, c: [5, 0.2, 0.1] });
+        }
+        if (H(i, 21) < 0.12 && sx > 9 && sz > 9) {
+          const px = x0 + 2 + (sx - 6) * H(i, 22), pz = z0 + 2 + (sz - 6) * H(i, 23);
+          for (const [lx, lz] of [[0, 0], [2.4, 0], [0, 2.4], [2.4, 2.4]]) b.box(px + lx, top, pz + lz, px + lx + 0.2, top + 1.4, pz + lz + 0.2, { c: DARK, ...D });
+          b.box(px - 0.1, top + 1.4, pz - 0.1, px + 2.7, top + 3.7, pz + 2.7, { c: RUST, ...D });
+        }
+        if (H(i, 24) < 0.18) {
+          const rh = 1.05, t = 0.06;
+          for (const hy of [rh, rh * 0.5]) {
+            b.box(x0, top + hy, z0, x1, top + hy + t, z0 + t, { c: DARK, ...D });
+            b.box(x0, top + hy, z1 - t, x1, top + hy + t, z1, { c: DARK, ...D });
+            b.box(x0, top + hy, z0, x0 + t, top + hy + t, z1, { c: DARK, ...D });
+            b.box(x1 - t, top + hy, z0, x1, top + hy + t, z1, { c: DARK, ...D });
+          }
+          for (const [px, pz] of [[x0, z0], [x1 - t, z0], [x0, z1 - t], [x1 - t, z1 - t]]) b.box(px, top, pz, px + t, top + rh, pz + t, { c: DARK, ...D });
+        }
+      }
+      if (sy > 10 && H(i, 25) < 0.5) {
+        const nU = 2 + ((H(i, 26) * 5) | 0);
+        for (let j = 0; j < nU; j++) {
+          const face = (H(i, 27 + j) * 4) | 0, t = H(i, 40 + j);
+          const yy = 3.6 * (1 + ((H(i, 50 + j) * Math.max(1, sy / 3.6 - 3)) | 0)) + 0.55;
+          const px = x0 + 1 + (sx - 3) * t, pz = z0 + 1 + (sz - 3) * t;
+          if (face === 0) b.box(px, yy, z1, px + 1.0, yy + 0.65, z1 + 0.45, { c: WHITE, ...D });
+          else if (face === 1) b.box(px, yy, z0 - 0.45, px + 1.0, yy + 0.65, z0, { c: WHITE, ...D });
+          else if (face === 2) b.box(x1, yy, pz, x1 + 0.45, yy + 0.65, pz + 1.0, { c: WHITE, ...D });
+          else b.box(x0 - 0.45, yy, pz, x0, yy + 0.65, pz + 1.0, { c: WHITE, ...D });
+        }
+      }
+      if (sy > 8 && H(i, 60) < 0.35) {
+        const t = 0.5 + (sz - 1) * H(i, 61);
+        b.box(x1, 0.3, z0 + t, x1 + 0.2, top - 0.5, z0 + t + 0.2, { c: DARK, ...D });
+      }
+    }
+  }
+
+  // ----------------------------------------------------------------- postes, farolas y cableado
+  private genUtilities(b: Builder) {
+    const POLE: RGB = [0.2, 0.21, 0.22];
+    const put = (ax: 0 | 1, li: number, side: number) => {
+      const lc = lineC(li), hw = hwOf(li), spacing = hw > 10 ? 32 : 48;
+      const off = lc + side * (hw + 1.3);
+      const top = hw > 10 ? 9.5 : 8;
+      let pv: [number, number] | null = null;
+      for (let s = -MAP_HALF + 6 + ((li * 7) % spacing); s < MAP_HALF - 6; s += spacing) {
+        const nl = Math.round((s + MAP_HALF) / PITCH);
+        if (nl < 0 || nl > BLOCKS || Math.abs(s - lineC(nl)) < hwOf(nl) + 5.5) { pv = null; continue; }
+        const px = ax === 0 ? off : s, pz = ax === 0 ? s : off;
+        b.box(px - 0.14, 0, pz - 0.14, px + 0.14, top, pz + 0.14, { c: POLE, det: true });
+        // travesaño con dos puntos de anclaje de cable
+        if (ax === 0) b.box(px - 0.55, top - 0.45, pz - 0.05, px + 0.55, top - 0.38, pz + 0.05, { c: POLE, det: true });
+        else b.box(px - 0.05, top - 0.45, pz - 0.55, px + 0.05, top - 0.38, pz + 0.55, { c: POLE, det: true });
+        if (hash2(li * 131 + s, ax, 55) < 0.6) {
+          const ex = ax === 0 ? px - side * 1.8 : px, ez = ax === 0 ? pz : pz - side * 1.8;
+          if (ax === 0) {
+            b.box(Math.min(px, ex), top - 0.18, pz - 0.04, Math.max(px, ex), top - 0.1, pz + 0.04, { c: POLE, det: true });
+            b.box(ex - 0.3, top - 0.24, pz - 0.15, ex + 0.3, top - 0.14, pz + 0.15, { em: true, c: [3.4, 2.3, 1.1], st: 1 });
+          } else {
+            b.box(px - 0.04, top - 0.18, Math.min(pz, ez), px + 0.04, top - 0.1, Math.max(pz, ez), { c: POLE, det: true });
+            b.box(px - 0.15, top - 0.24, ez - 0.3, px + 0.15, top - 0.14, ez + 0.3, { em: true, c: [3.4, 2.3, 1.1], st: 1 });
+          }
+          b.lamps.push(ex, 0, ez);
+        }
+        if (pv) {
+          for (const lat of [-0.45, 0.45]) {
+            const ax0 = ax === 0 ? off + lat : pv[0], az0 = ax === 0 ? pv[1] : off + lat;
+            const ax1 = ax === 0 ? off + lat : px, az1 = ax === 0 ? pz : off + lat;
+            const y = top - 0.4;
+            let lx = ax0, ly = y, lz = az0;
+            for (let k = 1; k <= 4; k++) {
+              const t = k / 4;
+              const nx = ax0 + (ax1 - ax0) * t, nz = az0 + (az1 - az0) * t, ny = y - 4 * 0.6 * t * (1 - t);
+              b.seg(lx, ly, lz, nx, ny, nz);
+              lx = nx; ly = ny; lz = nz;
+            }
+          }
+        }
+        pv = [px, pz];
+      }
+    };
+    for (let li = 0; li <= BLOCKS; li++) {
+      const ave = hwOf(li) > 10;
+      for (const ax of [0, 1] as const) {
+        put(ax, li, 1);
+        if (ave) put(ax, li, -1);
+      }
+    }
+  }
+
   // ----------------------------------------------------------------- meshes
+  private matC0!: THREE.MeshStandardMaterial;
+  private matC1!: THREE.MeshStandardMaterial;
+  private warm: THREE.InstancedMesh | null = null;
   private createMeshes(b: Builder) {
     const boxGeo = new THREE.BoxGeometry(1, 1, 1);
     const icoGeo = new THREE.IcosahedronGeometry(1, 0);
-    const matC = makeConcrete(this.low, false);
-    const matE = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    this.matC0 = makeConcrete(this.low, false, 0);
+    this.matC1 = makeConcrete(this.low, false, 1);
+    const matE = makeEmissive();
     const matF = makeFoliage();
-    const make = (geo: THREE.BufferGeometry, mat: THREE.Material, list: Inst[], withStyle: boolean, shadow: boolean) => {
+    const lineMat = withAtmos(new THREE.LineBasicMaterial({ color: 0x0c0d0f }));
+    const make = (geo: THREE.BufferGeometry, mat: THREE.Material, list: Inst[], shadow: boolean) => {
       const n = list.length;
-      const g = withStyle ? geo.clone() : geo;
+      const g = geo.clone();
       const mesh = new THREE.InstancedMesh(g, mat, n);
       const arr = mesh.instanceMatrix.array as Float32Array;
       const col = new Float32Array(n * 3);
@@ -791,27 +967,102 @@ export class World {
         st[i] = o.st;
       }
       mesh.instanceColor = new THREE.InstancedBufferAttribute(col, 3);
-      if (withStyle) g.setAttribute("aStyle", new THREE.InstancedBufferAttribute(st, 1));
+      g.setAttribute("aStyle", new THREE.InstancedBufferAttribute(st, 1));
       mesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
       mesh.computeBoundingSphere();
       mesh.matrixAutoUpdate = false;
       mesh.castShadow = shadow && this.shadows;
       mesh.receiveShadow = true;
+      this.stats.instances += n;
       return mesh;
     };
-    const keys = new Set<number>([...b.solid.keys(), ...b.emis.keys(), ...b.foli.keys()]);
+    const maxY = (l: Inst[] | undefined) => { let m = 0; if (l) for (const o of l) m = Math.max(m, o.y + o.sy / 2); return m; };
+    const keys = new Set<number>([...b.solid.keys(), ...b.emis.keys(), ...b.foli.keys(), ...b.det.keys(), ...b.lines.keys()]);
     keys.forEach((key) => {
-      const meshes: THREE.InstancedMesh[] = [];
-      const s = b.solid.get(key), e = b.emis.get(key), f = b.foli.get(key);
-      if (s && s.length) meshes.push(make(boxGeo, matC, s, true, true));
-      if (e && e.length) { const m = make(boxGeo, matE, e, false, false); m.receiveShadow = false; meshes.push(m); }
-      if (f && f.length) meshes.push(make(icoGeo, matF, f, false, true));
+      const s = b.solid.get(key), e = b.emis.get(key), f = b.foli.get(key), d = b.det.get(key), ln = b.lines.get(key);
       const far = key === -1;
       const ix = key % NCH, iz = Math.floor(key / NCH);
-      const c = far ? new THREE.Vector3() : new THREE.Vector3(CH_ORG + (ix + 0.5) * CH, 0, CH_ORG + (iz + 0.5) * CH);
-      meshes.forEach((m) => this.group.add(m));
-      this.chunks.push({ c, meshes, far });
+      const cx = far ? 0 : CH_ORG + (ix + 0.5) * CH, cz = far ? 0 : CH_ORG + (iz + 0.5) * CH;
+      const my = Math.max(maxY(s), maxY(e), maxY(f), maxY(d), 12);
+      const ch: Chunk = {
+        cx, cz, far, sphere: new THREE.Sphere(new THREE.Vector3(cx, my / 2, cz), Math.hypot(CH * 0.71, my / 2)),
+        solid: null, emis: null, foli: null, det: null, lines: null, lod: 0, occN: 0, lastF: -9, tall: false, gx0: 0, gz0: 0, gx1: 0, gz1: 0, shown: true,
+      };
+      if (s && s.length) { ch.solid = make(boxGeo, this.matC0, s, true); this.group.add(ch.solid); }
+      if (e && e.length) { ch.emis = make(boxGeo, matE, e, false); ch.emis.receiveShadow = false; this.group.add(ch.emis); }
+      if (f && f.length) { ch.foli = make(icoGeo, matF, f, true); this.group.add(ch.foli); }
+      if (d && d.length) { ch.det = make(boxGeo, this.matC0, d, false); this.group.add(ch.det); }
+      if (ln && ln.length) {
+        const g = new THREE.BufferGeometry();
+        g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(ln), 3));
+        ch.lines = new THREE.LineSegments(g, lineMat);
+        ch.lines.matrixAutoUpdate = false;
+        g.computeBoundingSphere();
+        this.stats.instances += ln.length / 6;
+        this.group.add(ch.lines);
+      }
+      this.chunks.push(ch);
     });
+    this.stats.chunks = this.chunks.length;
+    this.stats.detail = b.det.size ? [...b.det.values()].reduce((a, l) => a + l.length, 0) : 0;
+    // mini-instancia que fuerza la compilación del shader del anillo medio antes del primer frame (evita tirón al cruzar de anillo)
+    const wg = boxGeo.clone();
+    wg.setAttribute("aStyle", new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
+    this.warm = new THREE.InstancedMesh(wg, this.matC1, 1);
+    this.warm.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array([1, 1, 1]), 3);
+    this.warm.position.set(0, -80, 0); this.warm.scale.setScalar(0.01); this.warm.frustumCulled = false;
+    this.group.add(this.warm);
+  }
+  /** Tras compilar los shaders, la instancia de calentamiento deja de dibujarse. */
+  finishWarm() { if (this.warm) { this.warm.visible = false; } }
+
+  // ----------------------------------------------------------------- oclusión: mapa de alturas (CPU, sin lecturas de GPU)
+  private hgt!: Float32Array;
+  private gn = 0;
+  private buildOcclusion(cb: number[]) {
+    const gn = (this.gn = Math.ceil((MAP_HALF * 2 + 240) / GS) + 1);
+    const h = (this.hgt = new Float32Array(gn * gn));
+    for (let i = 0; i < cb.length; i += 6) {
+      const x0 = cb[i], y0 = cb[i + 1], z0 = cb[i + 2], x1 = cb[i + 3], y1 = cb[i + 4], z1 = cb[i + 5];
+      if (y0 > 1.0 || y1 < 4 || x1 - x0 < 2.5 || z1 - z0 < 2.5) continue; // solo masas macizas apoyadas en el suelo
+      const gx0 = Math.max(0, Math.ceil((x0 - GO) / GS - 0.5)), gx1 = Math.min(gn - 1, Math.floor((x1 - GO) / GS - 0.5));
+      const gz0 = Math.max(0, Math.ceil((z0 - GO) / GS - 0.5)), gz1 = Math.min(gn - 1, Math.floor((z1 - GO) / GS - 0.5));
+      for (let gz = gz0; gz <= gz1; gz++) for (let gx = gx0; gx <= gx1; gx++) { const k = gz * gn + gx; if (y1 > h[k]) h[k] = y1; }
+    }
+    for (const ch of this.chunks) {
+      if (ch.far) continue;
+      ch.gx0 = Math.max(0, Math.floor((ch.cx - CH / 2 - GO) / GS)); ch.gx1 = Math.min(gn - 1, Math.floor((ch.cx + CH / 2 - GO) / GS));
+      ch.gz0 = Math.max(0, Math.floor((ch.cz - CH / 2 - GO) / GS)); ch.gz1 = Math.min(gn - 1, Math.floor((ch.cz + CH / 2 - GO) / GS));
+      for (let gz = ch.gz0; gz <= ch.gz1 && !ch.tall; gz++) for (let gx = ch.gx0; gx <= ch.gx1; gx++) if (h[gz * gn + gx] >= 2) { ch.tall = true; break; }
+    }
+  }
+
+  /** ¿Queda el chunk completamente oculto tras la silueta de la ciudad? Conservador: basta un punto visible. */
+  private isOccluded(ch: Chunk, ex: number, ey: number, ez: number): boolean {
+    const hg = this.hgt, gn = this.gn;
+    for (let gz = ch.gz0; gz <= ch.gz1; gz += 2) {
+      for (let gx = ch.gx0; gx <= ch.gx1; gx += 2) {
+        const th = hg[gz * gn + gx];
+        if (th < 2) continue;
+        const tx = GO + (gx + 0.5) * GS, tz = GO + (gz + 0.5) * GS;
+        const dx = tx - ex, dz = tz - ez, len = Math.sqrt(dx * dx + dz * dz);
+        if (len < GS * 3) return false;
+        const steps = Math.min(120, Math.ceil(len / GS));
+        const lim = len - GS * 2.6;
+        let blocked = false;
+        for (let s = 1; s < steps; s++) {
+          const t = s / steps;
+          if (t * len > lim) break;
+          const px = ex + dx * t, pz = ez + dz * t;
+          const ix = Math.floor((px - GO) / GS), iz = Math.floor((pz - GO) / GS);
+          if (ix < 0 || iz < 0 || ix >= gn || iz >= gn) continue;
+          const bh = hg[iz * gn + ix];
+          if (bh > 0 && bh > ey + (th - ey) * t + 1.0) { blocked = true; break; }
+        }
+        if (!blocked) return false;
+      }
+    }
+    return true;
   }
 
   // ----------------------------------------------------------------- colisión
@@ -894,13 +1145,50 @@ export class World {
   }
 
   // ----------------------------------------------------------------- por frame
-  update(cam: THREE.Vector3, viewDist: number) {
-    const cull = viewDist * 1.6 + 170;
-    for (const ch of this.chunks) {
-      const vis = ch.far || Math.hypot(ch.c.x - cam.x, ch.c.z - cam.z) < cull;
-      for (const m of ch.meshes) m.visible = vis;
+  private frameNo = 0;
+  /**
+   * Visibilidad por chunk: distancia → frustum (para disparar la oclusión) → oclusión por mapa de alturas
+   * con histéresis → anillos de detalle (material completo / simplificado / props cercanos / cables).
+   * Cero asignaciones: solo recorre el array de chunks y escribe flags.
+   */
+  update(cam: THREE.Vector3, frustum: THREE.Frustum, cfg: { view: number; mid: number; detail: number; cables: boolean; night: number }, shadowFrame: boolean) {
+    const cull = cfg.view * 1.55 + 130;
+    const f = ++this.frameNo;
+    const chs = this.chunks, n = chs.length;
+    let vis = 0, occ = 0, evals = 0;
+    for (let i = 0; i < n; i++) {
+      const ch = chs[i];
+      if (ch.far) continue;
+      const dx = ch.cx - cam.x, dz = ch.cz - cam.z;
+      const nd = Math.max(0, Math.sqrt(dx * dx + dz * dz) - 85);
+      const inRange = nd < cull;
+      const inF = inRange && frustum.intersectsSphere(ch.sphere);
+      if (inF && ch.tall && nd > 100 && evals < 28) {
+        if (ch.lastF !== f - 1) { // acaba de entrar en pantalla → evaluación inmediata, sin histéresis
+          ch.occN = this.isOccluded(ch, cam.x, cam.y, cam.z) ? 3 : 0; evals++;
+        } else if ((i + f) % 8 === 0) {
+          if (this.isOccluded(ch, cam.x, cam.y, cam.z)) { if (ch.occN < 3) ch.occN++; } else ch.occN = 0;
+          evals++;
+        }
+      }
+      if (inF) ch.lastF = f;
+      // si no está en el frustum no se oculta (el shadow pass podría necesitarlo); three ya lo descarta del pase principal
+      const hidden = ch.occN >= 3 && inF && !shadowFrame;
+      const show = inRange && !hidden;
+      if (show) vis++; else if (inRange) occ++;
+      if (ch.lod === 0 && nd > cfg.mid + 15) { ch.lod = 1; if (ch.solid) ch.solid.material = this.matC1; if (ch.det) ch.det.material = this.matC1; }
+      else if (ch.lod === 1 && nd < cfg.mid - 15) { ch.lod = 0; if (ch.solid) ch.solid.material = this.matC0; if (ch.det) ch.det.material = this.matC0; }
+      if (ch.solid) ch.solid.visible = show;
+      if (ch.emis) ch.emis.visible = show;
+      if (ch.foli) ch.foli.visible = show && nd < cfg.view * 1.1;
+      if (ch.det) ch.det.visible = show && nd < cfg.detail;
+      if (ch.lines) ch.lines.visible = show && cfg.cables && nd < 420;
     }
-    for (const s of this.signs) s.visible = Math.hypot(s.position.x - cam.x, s.position.z - cam.z) < viewDist * 1.5;
+    this.stats.visible = vis; this.stats.occluded = occ;
+    for (const s of this.signs) s.visible = Math.hypot(s.position.x - cam.x, s.position.z - cam.z) < cfg.view * 1.5;
     for (const bc of this.beacons) bc.beam.visible = true;
+    if (this.fx) {
+      if (this.fx.glow) this.fx.glow.visible = cfg.night > 0.04;
+    }
   }
 }

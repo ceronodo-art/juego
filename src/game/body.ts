@@ -14,9 +14,9 @@ interface Pose {
 const KEYS: (keyof Pose)[] = ["hipL", "hipR", "knL", "knR", "shL", "shR", "elL", "elR", "abL", "abR", "lean", "twist", "hipsY", "pitch", "roll", "planted"];
 
 function wrapPi(a: number) {
-  while (a > Math.PI) a -= Math.PI * 2;
-  while (a < -Math.PI) a += Math.PI * 2;
-  return a;
+  // por módulo: inmune a valores enormes/no finitos (un bucle while podía girar miles de millones de veces)
+  if (!Number.isFinite(a)) return 0;
+  return a - Math.round(a / (Math.PI * 2)) * Math.PI * 2;
 }
 
 export class Body {
