@@ -6,6 +6,21 @@ html, body, #root {
   background: #0b0c0e;
   overflow: hidden;
 }
+/* móvil/tablet: sin scroll, sin zoom por doble toque, sin selección ni menú contextual, sin «rubber-band» ni gestos del navegador */
+html, body {
+  height: 100dvh;
+  overscroll-behavior: none;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  -webkit-text-size-adjust: 100%;
+  position: fixed;
+  inset: 0;
+  width: 100%;
+}
+canvas { touch-action: none; }
 
 .loadbar { animation: load 1.2s ease-in-out infinite; }
 @keyframes load {

@@ -1,0 +1,103 @@
+{
+ "images": {},
+ "trace": {
+  "framesA": 180,
+  "framesB": 180,
+  "maxPosDiff_m": 0,
+  "maxVelDiff_ms": 0,
+  "modeMismatches": 0,
+  "eventsA": "step,step,step,step,step,step,step,jump,land,step,step,step,step,step,step",
+  "eventsB": "step,step,step,step,step,step,step,jump,land,step,step,step,step,step,step",
+  "eventsIdentical": true
+ },
+ "metrics": {
+  "fpsAvg": {
+   "antes": 1.105,
+   "despues": 1.216
+  },
+  "ft50": {
+   "antes": 800,
+   "despues": 816.7
+  },
+  "ft95": {
+   "antes": 1683.3,
+   "despues": 916.7
+  },
+  "ft99": {
+   "antes": 2166.5,
+   "despues": 1716.5
+  },
+  "cpu50": {
+   "antes": 2.6,
+   "despues": 2.3
+  },
+  "cpu95": {
+   "antes": 5.1,
+   "despues": 4.2
+  },
+  "cpuMean": {
+   "antes": 16.431,
+   "despues": 15.343
+  },
+  "gpuMs": {
+   "antes": 876.103,
+   "despues": 820.795
+  },
+  "calls": {
+   "antes": 223.846,
+   "despues": 223.833
+  },
+  "callsMax": {
+   "antes": 260,
+   "despues": 260
+  },
+  "tris": {
+   "antes": 97794.728,
+   "despues": 97791.247
+  },
+  "uploadKB": {
+   "antes": 2.148,
+   "despues": 2.148
+  },
+  "heapMB": {
+   "antes": 42.629,
+   "despues": 45.204
+  },
+  "geoms": {
+   "antes": 480,
+   "despues": 480
+  },
+  "textures": {
+   "antes": 18,
+   "despues": 18
+  },
+  "programs": {
+   "antes": 41,
+   "despues": 41
+  },
+  "chunksVisible": {
+   "antes": 335,
+   "despues": 335
+  },
+  "chunksOccluded": {
+   "antes": 83,
+   "despues": 83
+  },
+  "ttp_ms": {
+   "antes": 3115,
+   "despues": 2631
+  },
+  "route": {
+   "antes": [
+    26,
+    0,
+    1.7
+   ],
+   "despues": [
+    26,
+    0,
+    1.7
+   ]
+  }
+ }
+}

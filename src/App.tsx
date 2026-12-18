@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { Engine, HudData, Quality, BenchReport } from "./game/engine";
 import type { PerfStats } from "./game/perf";
+import type { TouchControls } from "./touch/controls";
+import ControlsPanel from "./components/ControlsPanel";
+import { prefs, touchWanted } from "./game/prefs";
 
 type Phase = "select" | "loading" | "ready" | "playing" | "paused" | "error";
 
 const QUALITIES: { id: Quality; name: string; desc: string }[] = [
-  { id: "auto", name: "AUTOMÁTICO", desc: "Mide el frame-time real y ajusta resolución, bloom, sombras y detalle con histéresis" },
+  { id: "auto", name: "AUTOMÁTICO", desc: "Elige el nivel según tu equipo y lo mantiene · nunca baja la calidad por su cuenta" },
   { id: "low", name: "BÁSICO", desc: "Sin sombras de mapa · 480 m · sin bloom" },
   { id: "medium", name: "EQUILIBRADO", desc: "Sombras 1K cacheadas · MSAA×2 · bloom ligero · 800 m" },
   { id: "high", name: "CINEMÁTICO", desc: "Sombras 2K · MSAA×4 · bloom · haces de luz · 1250 m" },
@@ -28,6 +31,28 @@ const CONTROLS: [string, string][] = [
   ["R", "Volver a un punto seguro (2 veces = inicio)"],
 ];
 
+const TOUCH_CONTROLS: [string, string][] = [
+  ["Pulgar izquierdo", "Arrastra: moverte (analógico) · hasta el borde = sprint"],
+  ["Pulgar derecho", "Arrastra: mirar (también desde SALTAR / DESLIZAR)"],
+  ["SALTAR", "Mantén para más altura · junto a un borde: trepar / vault"],
+  ["SALTAR en el aire", "Contra un muro: correr por pared · salto de pared"],
+  ["DESLIZAR (en sprint)", "Deslizarte · al caer: voltereta"],
+  ["SPRINT", "Activa / desactiva la carrera"],
+  ["Botones superiores", "Pausa · cámara · hora del día · silencio · respawn (mantén)"],
+  ["Mando", "Stick izq. mover · der. mirar · A saltar · B deslizar · LT sprint · Start pausa"],
+];
+
+function goFullscreen() {
+  try {
+    const el = document.documentElement;
+    if (document.fullscreenElement || !el.requestFullscreen) return;
+    el.requestFullscreen({ navigationUI: "hide" }).then(() => {
+      const o = screen.orientation as ScreenOrientation & { lock?: (o: string) => Promise<void> };
+      if (Math.min(screen.width, screen.height) < 600) o.lock?.("landscape")?.catch(() => {}); // solo móviles; si el navegador no deja, no se bloquea al usuario
+    }).catch(() => {});
+  } catch { /* iOS Safari (iPhone) no ofrece pantalla completa: se recomienda «Añadir a pantalla de inicio» */ }
+}
+
 const DIRS: [string, number][] = [["N", 0], ["NE", 45], ["E", 90], ["SE", 135], ["S", 180], ["SO", 225], ["O", 270], ["NO", 315]];
 
 function wrap180(a: number) {
@@ -43,7 +68,7 @@ function Compass({ heading }: { heading: number }) {
     if (Math.abs(rel) < 75) ticks.push({ a, rel, label: DIRS.find((d) => d[1] === a)?.[0] });
   }
   return (
-    <div className="relative h-9 w-[420px] max-w-[70vw] overflow-hidden border-y border-white/30 bg-black/30 backdrop-blur-[2px]"
+    <div className="relative h-9 w-[420px] max-w-[70vw] max-[900px]:max-w-[34vw] overflow-hidden border-y border-white/30 bg-black/30 backdrop-blur-[2px]"
       style={{ maskImage: "linear-gradient(90deg, transparent, #000 20%, #000 80%, transparent)", WebkitMaskImage: "linear-gradient(90deg, transparent, #000 20%, #000 80%, transparent)" }}>
       {ticks.map((t) => (
         <div key={t.a} className="absolute top-0 flex -translate-x-1/2 flex-col items-center" style={{ left: `calc(50% + ${t.rel * 2.8}px)` }}>
@@ -69,6 +94,12 @@ export default function App() {
   const [toast, setToast] = useState<{ title: string; sub?: string; id: number } | null>(null);
   const [help, setHelp] = useState(true);
   const [err, setErr] = useState("");
+  const [touchOn, setTouchOn] = useState(touchWanted);
+  const [panel, setPanel] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [engineOn, setEngineOn] = useState(false);
+  const touchRef = useRef<TouchControls | null>(null);
+  const hudKey = useRef("");
   const phaseRef = useRef<Phase>(phase);
   phaseRef.current = phase;
   const perfOnRef = useRef(false);
@@ -92,6 +123,7 @@ export default function App() {
       (window as unknown as { __game?: Engine }).__game = eng;
       engineRef.current = eng;
       eng.start();
+      setEngineOn(true);
       setPhase("ready");
     } catch (e) {
       console.error(e);
@@ -101,13 +133,64 @@ export default function App() {
   }, [quality]);
 
   const enter = useCallback(() => {
-    engineRef.current?.lock();
+    const eng = engineRef.current;
+    if (!eng) return;
+    if (touchOn && prefs.touch.fullscreen) goFullscreen();
+    eng.enter(touchOn); // gesto del usuario: desbloquea el audio (iOS/Android) y entra en juego
+  }, [touchOn]);
+
+  // ¿táctil? (pantalla de puntero grueso, o primer toque real en equipos híbridos en modo Auto)
+  useEffect(() => {
+    const f = () => setTouchOn(touchWanted());
+    const un = prefs.subscribe(f);
+    let mq: MediaQueryList | null = null;
+    try { mq = window.matchMedia("(pointer: coarse)"); mq.addEventListener("change", f); } catch { /* sin matchMedia */ }
+    const pd = (e: PointerEvent) => { if (e.pointerType === "touch" && prefs.touch.mode === "auto") setTouchOn(true); };
+    window.addEventListener("pointerdown", pd, { passive: true });
+    return () => { un(); mq?.removeEventListener("change", f); window.removeEventListener("pointerdown", pd); };
   }, []);
+
+  // la capa táctil se carga (import dinámico) solo cuando hay motor + pantalla táctil; es DOM imperativo, sin renders de React
+  useEffect(() => {
+    if (!engineOn || !touchOn) return;
+    let dead = false, tc: TouchControls | null = null;
+    (async () => {
+      const { TouchControls } = await import("./touch/controls");
+      const eng = engineRef.current;
+      if (dead || !eng) return;
+      tc = new TouchControls(eng.input, { onPause: () => eng.pause(), onEditDone: () => setEditing(false) });
+      touchRef.current = tc; eng.attachTouchUI(tc);
+      tc.setMuted(eng.hud.muted);
+      tc.setActive(phaseRef.current === "playing");
+      if (phaseRef.current === "playing") tc.showTutorial();
+    })();
+    return () => { dead = true; tc?.destroy(); touchRef.current = null; engineRef.current?.attachTouchUI(null); };
+  }, [engineOn, touchOn]);
+  useEffect(() => {
+    const tc = touchRef.current;
+    if (!tc) return;
+    tc.setActive(phase === "playing");
+    if (phase === "playing") tc.showTutorial();
+  }, [phase]);
+  useEffect(() => { touchRef.current?.setEditing(editing); }, [editing]);
+  useEffect(() => { // la pantalla no se apaga mientras juegas (móvil)
+    if (phase !== "playing" || !touchOn) return;
+    let dead = false, lock: { release?: () => Promise<void> } | null = null;
+    (navigator as unknown as { wakeLock?: { request: (t: string) => Promise<{ release: () => Promise<void> }> } }).wakeLock?.request("screen")
+      .then((l) => { if (dead) l.release().catch(() => {}); else lock = l; }).catch(() => {});
+    return () => { dead = true; lock?.release?.()?.catch(() => {}); };
+  }, [phase, touchOn]);
 
   useEffect(() => {
     const id = window.setInterval(() => {
       const e = engineRef.current;
-      if (e && (phaseRef.current === "playing" || phaseRef.current === "paused")) { setHud({ ...e.hud }); if (perfOnRef.current) setPerf({ ...e.stats }); }
+      if (e && (phaseRef.current === "playing" || phaseRef.current === "paused")) {
+        // solo se re-renderiza React cuando cambia algo que se ve en pantalla
+        const h = e.hud;
+        const key = `${Math.round(h.speed * 3.6)}|${Math.round(h.height)}|${Math.round(h.heading * 2)}|${h.found}|${Math.round(h.targetDist)}|${Math.round(h.targetArrow * 20)}|${h.mode}|${h.envName}|${h.fp}|${Math.round(h.fps)}|${Math.round(h.volume * 100)}|${h.muted}`;
+        if (key !== hudKey.current) { hudKey.current = key; setHud({ ...h }); }
+        if (perfOnRef.current) setPerf({ ...e.stats });
+      }
     }, 90);
     return () => window.clearInterval(id);
   }, []);
@@ -158,18 +241,18 @@ export default function App() {
             )}
           </div>
 
-          <div className="pointer-events-none absolute right-5 top-4 text-right text-xs uppercase tracking-widest">
+          <div className="pointer-events-none absolute right-[max(1.25rem,env(safe-area-inset-right))] top-[max(1rem,env(safe-area-inset-top))] text-right text-xs uppercase tracking-widest">
             <div className="text-white/50">Miradores</div>
             <div className="text-3xl font-black leading-none text-[#ff6a2b]">{hud.found}<span className="text-white/40">/{hud.total}</span></div>
             <div className="mt-2 text-white/60">{hud.envName}</div>
             <div className="mt-1 text-[10px] text-white/35">{Math.round(hud.fps)} fps · res {Math.round(hud.res * 100)}% · calidad {hud.step === 0 ? "máx" : `−${hud.step}`} · vol {Math.round(hud.volume * 100)}%</div>
           </div>
 
-          <div className="pointer-events-none absolute bottom-6 left-6">
+          <div className="pointer-events-none absolute bottom-[max(1.5rem,env(safe-area-inset-bottom))] left-[max(1.5rem,env(safe-area-inset-left))]">
             <div className="flex items-end gap-6">
               <div>
                 <div className="text-[10px] uppercase tracking-[0.3em] text-white/50">Velocidad</div>
-                <div className="text-6xl font-black leading-none tabular-nums">{speedKmh}<span className="ml-1 text-sm font-normal text-white/50">km/h</span></div>
+                <div className="text-4xl font-black leading-none tabular-nums sm:text-6xl">{speedKmh}<span className="ml-1 text-sm font-normal text-white/50">km/h</span></div>
               </div>
               <div>
                 <div className="text-[10px] uppercase tracking-[0.3em] text-white/50">Altura</div>
@@ -183,14 +266,14 @@ export default function App() {
 
           {toast && (
             <div key={toast.id} className="toast pointer-events-none absolute bottom-24 left-1/2 -translate-x-1/2 text-center">
-              <div className="border-y-2 border-[#ff6a2b] bg-black/55 px-10 py-3 backdrop-blur-sm">
-                <div className="text-2xl font-black uppercase tracking-[0.25em]">{toast.title}</div>
+              <div className="border-y-2 border-[#ff6a2b] bg-black/55 px-4 py-3 backdrop-blur-sm sm:px-10">
+                <div className="text-lg font-black sm:text-2xl uppercase tracking-[0.25em]">{toast.title}</div>
                 {toast.sub && <div className="mt-1 text-sm uppercase tracking-widest text-white/70">{toast.sub}</div>}
               </div>
             </div>
           )}
 
-          {help && phase === "playing" && (
+          {help && phase === "playing" && !touchOn && (
             <div className="pointer-events-none absolute bottom-6 right-6 w-[290px] border border-white/20 bg-black/45 p-3 text-[11px] leading-relaxed backdrop-blur-[2px]">
               <div className="mb-1 flex justify-between uppercase tracking-widest text-white/50"><span>Controles</span><span>H ocultar</span></div>
               {CONTROLS.slice(0, 9).map(([k, v]) => (
@@ -203,10 +286,11 @@ export default function App() {
 
       {/* ---------------- Pantallas ---------------- */}
       {(phase === "select" || phase === "loading" || phase === "error") && (
-        <div className="absolute inset-0 flex items-center justify-center bg-[#0e0f11]" style={{ backgroundImage: "linear-gradient(180deg,#14161a 0%,#0b0c0e 100%)" }}>
+        <div className="absolute inset-0 overflow-y-auto bg-[#0e0f11]" style={{ backgroundImage: "linear-gradient(180deg,#14161a 0%,#0b0c0e 100%)", touchAction: "pan-y", paddingTop: "env(safe-area-inset-top)", paddingBottom: "env(safe-area-inset-bottom)" }}>
+          <div className="flex min-h-full items-center justify-center py-5">
           <div className="w-[min(920px,92vw)]">
             <div className="mb-1 text-xs uppercase tracking-[0.5em] text-[#ff6a2b]">Exploración · Parkour · Distopía</div>
-            <h1 className="text-[clamp(48px,11vw,140px)] font-black uppercase leading-[0.85] tracking-tighter" style={{ fontFamily: "Impact, 'Arial Black', sans-serif" }}>
+            <h1 className="text-[clamp(40px,min(11vw,17vh),140px)] font-black uppercase leading-[0.85] tracking-tighter" style={{ fontFamily: "Impact, 'Arial Black', sans-serif" }}>
               Horizonte<br /><span className="text-[#ff6a2b]">de Hormigón</span>
             </h1>
             <p className="mt-5 max-w-xl text-sm leading-relaxed text-white/65">
@@ -228,7 +312,8 @@ export default function App() {
                 <button onClick={load} className="mt-6 w-full bg-[#ff6a2b] py-4 text-lg font-black uppercase tracking-[0.4em] text-black transition hover:bg-[#ff8247] sm:w-auto sm:px-14">
                   Generar ciudad
                 </button>
-                <div className="mt-3 text-[11px] text-white/35">Resolución dinámica con histéresis en todos los niveles; «Automático» además degrada primero lo menos visible (rayos de luz, bloom, detalle lejano) y recupera calidad cuando hay margen.</div>
+                <button onClick={() => setPanel(true)} className="mt-3 block min-h-11 border border-white/40 px-5 text-xs uppercase tracking-[0.3em] text-white/80 sm:ml-4 sm:mt-6 sm:inline-block">Ajustes de control</button>
+                <div className="mt-3 text-[11px] text-white/35">La calidad nunca baja sola: cada nivel conserva exactamente su resolución, sombras, bloom, distancia de vista y detalle. Controles táctiles y mando incluidos.</div>
               </>
             )}
             {phase === "loading" && (
@@ -246,22 +331,26 @@ export default function App() {
               </div>
             )}
           </div>
+          </div>
         </div>
       )}
 
-      {(phase === "ready" || phase === "paused") && (
-        <div onClick={enter} className="absolute inset-0 flex cursor-pointer items-end justify-start bg-gradient-to-t from-black/85 via-black/30 to-black/20 p-[5vw]">
+      {(phase === "ready" || phase === "paused") && !editing && (
+        <div onClick={enter} className="absolute inset-0 flex cursor-pointer items-end justify-start overflow-y-auto bg-gradient-to-t from-black/85 via-black/30 to-black/20 p-[5vw] pb-[max(5vw,env(safe-area-inset-bottom))] pl-[max(5vw,env(safe-area-inset-left))]" style={{ touchAction: "pan-y" }}>
           <div className="max-w-4xl">
             <div className="text-xs uppercase tracking-[0.5em] text-[#ff6a2b]">{phase === "paused" ? "En pausa" : "Ciudad lista"}</div>
             <h2 className="mt-1 text-[clamp(36px,7vw,88px)] font-black uppercase leading-[0.9] tracking-tighter" style={{ fontFamily: "Impact, 'Arial Black', sans-serif" }}>
               {phase === "paused" ? "Continuar" : "Entrar en la ciudad"}
             </h2>
             <div className="mt-5 grid grid-cols-1 gap-x-8 gap-y-1 text-[12px] sm:grid-cols-2">
-              {CONTROLS.map(([k, v]) => (
+              {(touchOn ? TOUCH_CONTROLS : CONTROLS).map(([k, v]) => (
                 <div key={k} className="flex gap-3"><span className="w-40 shrink-0 font-bold text-[#ff9a3c]">{k}</span><span className="text-white/70">{v}</span></div>
               ))}
             </div>
-            <div className="mt-6 inline-block bg-[#ff6a2b] px-10 py-3 text-base font-black uppercase tracking-[0.4em] text-black">Clic para jugar</div>
+            <div className="mt-6 flex flex-wrap items-center gap-3">
+              <div className="inline-block bg-[#ff6a2b] px-10 py-3 text-base font-black uppercase tracking-[0.4em] text-black">{touchOn ? "Toca para jugar" : "Clic para jugar"}</div>
+              <button onClick={(e) => { e.stopPropagation(); setPanel(true); }} className="min-h-11 border border-white/40 bg-black/40 px-5 text-xs uppercase tracking-[0.3em] text-white/85">Ajustes de control</button>
+            </div>
             <div className="mt-3 text-[11px] text-white/45">Usa auriculares: el sonido es espacial. Un haz de luz naranja marca el mirador más cercano.</div>
           </div>
         </div>
@@ -279,9 +368,9 @@ export default function App() {
           <div>heap JS {perf.heapMB ? perf.heapMB.toFixed(0) + " MB" : "n/d"} · WebGPU {perf.webgpu ? "disponible (no usado)" : "no"}</div>
         </div>
       )}
-      {(phase === "ready" || phase === "paused") && (
+      {(phase === "ready" || phase === "paused") && !editing && (
         <div className="absolute right-4 top-4 z-10 flex flex-col items-end gap-2 text-xs">
-          <button onClick={(e) => { e.stopPropagation(); runBench(); }} disabled={bench === "running"} className="border border-white/40 bg-black/50 px-3 py-1 uppercase tracking-widest hover:bg-white/10 disabled:opacity-50">
+          <button onClick={(e) => { e.stopPropagation(); runBench(); }} disabled={bench === "running"} className="border border-white/40 bg-black/50 px-2 py-1 text-[10px] uppercase tracking-widest hover:bg-white/10 disabled:opacity-50 sm:px-3 sm:text-xs">
             {bench === "running" ? "Benchmark en curso (20 s)…" : "Benchmark determinista 20 s"}
           </button>
           {bench && bench !== "running" && (
@@ -297,6 +386,7 @@ export default function App() {
           )}
         </div>
       )}
+      {panel && <ControlsPanel input={engineRef.current?.input ?? null} touchOn={touchOn} onClose={() => setPanel(false)} onEdit={() => { setPanel(false); setEditing(true); }} />}
     </div>
   );
 }

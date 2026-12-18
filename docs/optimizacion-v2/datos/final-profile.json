@@ -1,0 +1,53 @@
+{
+ "nodes": 1880,
+ "cpu50": 2.299999952316284,
+ "cpu95": 4,
+ "cpuMean": 12.65679042427628,
+ "sections": {
+  "body.update (animación)": {
+   "mean": 0.089,
+   "p95": 0.2,
+   "n": 181
+  },
+  "updateCamera": {
+   "mean": 0.02,
+   "p95": 0.1,
+   "n": 181
+  },
+  "applyEnv": {
+   "mean": 0.001,
+   "p95": 0,
+   "n": 181
+  },
+  "updateLights": {
+   "mean": 0.005,
+   "p95": 0,
+   "n": 181
+  },
+  "world.update (visibilidad/oclusión)": {
+   "mean": 0.196,
+   "p95": 0.3,
+   "n": 181
+  },
+  "updateAudio": {
+   "mean": 0.001,
+   "p95": 0,
+   "n": 181
+  },
+  "updateHud": {
+   "mean": 0.009,
+   "p95": 0.1,
+   "n": 181
+  },
+  "renderer.render (todas las pasadas)": {
+   "mean": 1.602,
+   "p95": 1.9,
+   "n": 1267
+  },
+  "post.render (envío de comandos GL)": {
+   "mean": 11.286,
+   "p95": 3.9,
+   "n": 181
+  }
+ }
+}

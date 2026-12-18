@@ -1,0 +1,30 @@
+{
+ "images": {
+  "atardecer-calle": {
+   "identical": false,
+   "meanAbsDiff": 0.2009,
+   "maxDiff": 225,
+   "pixelsOver8": "0.1793 %"
+  },
+  "mediodia": {
+   "identical": false,
+   "meanAbsDiff": 0.1014,
+   "maxDiff": 104,
+   "pixelsOver8": "0.0234 %"
+  },
+  "noche": {
+   "identical": false,
+   "meanAbsDiff": 0.0054,
+   "maxDiff": 153,
+   "pixelsOver8": "0.0117 %"
+  },
+  "amanecer-azotea": {
+   "identical": false,
+   "meanAbsDiff": 0.0005,
+   "maxDiff": 12,
+   "pixelsOver8": "0.0026 %"
+  }
+ },
+ "trace": {},
+ "metrics": {}
+}

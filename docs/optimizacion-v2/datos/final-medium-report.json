@@ -1,0 +1,43 @@
+{
+ "tier": "medium",
+ "W": "640",
+ "H": "360",
+ "ttp": 2742,
+ "rep": {
+  "frames": 162,
+  "seconds": 3,
+  "fpsAvg": 1.311085877532964,
+  "ft50": 700,
+  "ft95": 1433.300048828125,
+  "ft99": 2716.5,
+  "cpu50": 2.299999952316284,
+  "cpu95": 4,
+  "cpuMean": 2.5067901155095043,
+  "gpuMs": 788.922947883606,
+  "gpuSupported": true,
+  "calls": 216.2716049382716,
+  "callsMax": 419,
+  "tris": 89443.14814814815,
+  "uploadKB": 2.1484375,
+  "heapMB": 45.20416259765625,
+  "heapGrowMB": 0,
+  "geoms": 520,
+  "textures": 16,
+  "programs": 41,
+  "res": 1,
+  "step": 0,
+  "tier": "medium",
+  "shadowUpdates": 1,
+  "chunksVisible": 313,
+  "chunksOccluded": 80,
+  "renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device (Subzero) (0x0000C0DE)), SwiftShader driver)",
+  "route": [
+   26,
+   0,
+   1.7
+  ]
+ },
+ "logs": [
+  "warning: THREE.WebGLRenderer: KHR_parallel_shader_compile extension not supported."
+ ]
+}

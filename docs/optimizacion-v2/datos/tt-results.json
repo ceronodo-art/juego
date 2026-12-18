@@ -1,0 +1,184 @@
+{
+ "viewport": [
+  "844",
+  "390"
+ ],
+ "results": [
+  {
+   "name": "detecta pantalla táctil y muestra «Toca para jugar»",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "tap → entra en juego sin pointer lock",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "aparecen los controles táctiles",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "joystick analógico: empuje parcial → 0 < f < 1 y sin sprint",
+   "pass": true,
+   "extra": "f=0.20"
+  },
+  {
+   "name": "empujar hasta el borde → f≈1 y sprint",
+   "pass": true,
+   "extra": "f=1.00 sprint=true"
+  },
+  {
+   "name": "el joystick aparece donde apoya el pulgar",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "dedo de cámara gira yaw sin soltar el joystick",
+   "pass": true,
+   "extra": "Δyaw=-1.01 f=1.00"
+  },
+  {
+   "name": "SALTAR con 3 dedos simultáneos: pulsación registrada",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "el personaje salta (evento «jump» del juego) mientras corre y mira",
+   "pass": true,
+   "extra": "eventos=step,step,step,jump"
+  },
+  {
+   "name": "arrastrar desde SALTAR gira la cámara y mantiene el salto",
+   "pass": true,
+   "extra": "Δyaw=0.38 jump=true"
+  },
+  {
+   "name": "soltar SALTAR no cancela joystick ni cámara",
+   "pass": true,
+   "extra": "jump=false f=1.00"
+  },
+  {
+   "name": "DESLIZAR en sprint inicia slide (evento «slide»)",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "DESLIZAR mantiene crouch mientras el dedo está apoyado",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "botón CÁMARA cambia 1ª/3ª persona sin soltar el joystick",
+   "pass": true,
+   "extra": "fp=true f=1.00"
+  },
+  {
+   "name": "soltar el joystick pone f=0 y apaga el sprint de borde",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "botón SPRINT es toggle",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "toque de palma (contacto enorme) ignorado",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "touchcancel libera todo sin dejar botones pegados",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "rotar a vertical: todos los botones dentro de pantalla",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "rotar no pierde el botón pulsado",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "layout vertical distinto del horizontal (SALTAR reubicado)",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "botón PAUSA pausa el juego y oculta los controles",
+   "pass": false,
+   "extra": "locked=true btn=tc-btn sm | top=tc-btn sm | vp=844x390 rect={\"x\":66.6875,\"y\":55.390625,\"w\":66.09375}"
+  },
+  {
+   "name": "editor: arrastrar SALTAR cambia su posición",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "editor: tamaño + agranda el botón",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "preferencias guardadas en localStorage",
+   "pass": true,
+   "extra": "{\"x\":0.7909934834123222,\"y\":0.7015346153846154,\"s\":1.1}"
+  },
+  {
+   "name": "editor: Restablecer devuelve la posición por defecto",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "mando: Start entra/continúa en el juego",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "mando: stick izquierdo analógico → f parcial; zona muerta/curva aplicadas",
+   "pass": true,
+   "extra": "f=0.26"
+  },
+  {
+   "name": "mando: stick derecho gira la cámara",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "mando: A = salto (held)",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "mando: Start pausa",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "contexto perdido: el juego se pausa, sin excepciones",
+   "pass": true,
+   "extra": ""
+  },
+  {
+   "name": "contexto restaurado: la partida conserva su estado y el bucle sigue",
+   "pass": true,
+   "extra": "{\"before\":{\"x\":3.8317716242990523,\"z\":22.647742175637983,\"t\":8.998414000000002},\"after\":{\"x\":3.8050743366808577,\"z\":22.692836039394304,\"t\":9.098414000000004,\"lost\":false}}"
+  },
+  {
+   "name": "pestaña oculta → pausa automática",
+   "pass": true,
+   "extra": ""
+  }
+ ],
+ "consoleLogs": [
+  "warning: THREE.WebGLRenderer: KHR_parallel_shader_compile extension not supported.",
+  "warning: WebGL: INVALID_OPERATION: delete: object does not belong to this context",
+  "warning: WebGL: INVALID_OPERATION: delete: object does not belong to this context",
+  "warning: WebGL: INVALID_OPERATION: delete: object does not belong to this context"
+ ]
+}

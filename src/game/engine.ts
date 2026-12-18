@@ -7,7 +7,9 @@ import { SKY_UNIFORMS, makeConcrete, makeSkyMaterial, shared, MAP_HALF, PITCH, B
 import { ATMOS, withAtmos } from "./atmosphere";
 import { PostFX } from "./post";
 import { PerfMonitor, type PerfStats } from "./perf";
-import { TIERS, LADDER, Governor, guessTier, type QualityId, type Tier } from "./quality";
+import { TIERS, guessTier, type QualityId, type Tier } from "./quality";
+import { InputHub, CTX_FALL, CTX_RUN, CTX_WALL } from "./input";
+import { prefs } from "./prefs";
 import { TRAFFIC_UNIFORMS } from "./cityfx";
 import { clamp } from "./rng";
 
@@ -56,6 +58,9 @@ function lerpEnv(out: Env, a: Env, b: Env, t: number) {
   for (const k of COL_KEYS) out[k].copy(a[k]).lerp(b[k], t);
 }
 
+const PROBE_D = [4, 9, 16, 26];
+const PROBE_DIRS: [number, number][] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+export interface TouchUI { setContext(bits: number): void; setMuted(m: boolean): void }
 const wrapPi = (a: number) => (Number.isFinite(a) ? a - Math.round(a / (Math.PI * 2)) * Math.PI * 2 : 0);
 const hwOf = (i: number) => (i % 4 === 0 ? 17 : 9);
 const lineC = (i: number) => (i - BLOCKS / 2) * PITCH;
@@ -175,7 +180,8 @@ export class Engine {
   hud: HudData = { speed: 0, height: 0, heading: 0, found: 0, total: 0, targetDist: 0, targetArrow: 0, targetName: "", mode: "", envName: "", fps: 60, fp: false, muted: false, res: 1, volume: 0.9, step: 0, tier: "" };
   locked = false;
   readonly perf = new PerfMonitor();
-  gov!: Governor;
+  /** Entrada táctil + mando (el teclado/ratón siguen entrando por los manejadores de abajo, sin cambios). */
+  readonly input = new InputHub();
   ttpMs = 0; // tiempo hasta el primer frame jugable (desde el inicio de la navegación)
 
   private container: HTMLElement;
@@ -280,15 +286,16 @@ export class Engine {
   async init(report?: (f: number, label: string) => void) {
     const tierId = this.quality === "auto" ? guessTier() : this.quality;
     this.tier = TIERS[tierId];
-    this.gov = new Governor(this.quality === "auto" ? LADDER.length - 1 : 3, 0);
     const q = this.tier;
     report?.(0.01, "Iniciando WebGL2");
-    const renderer = (this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance", stencil: false }));
+    const renderer = (this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance", stencil: false, depth: false }));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.shadowMap.enabled = q.shadow > 0;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.shadowMap.autoUpdate = false; // sombras de la ciudad CACHEADAS: solo se redibujan cuando cambia el sol o el jugador sale del área
     renderer.info.autoReset = false;
+    // el framebuffer del canvas solo recibe el composite final (quad a pantalla completa, sin test de profundidad): no necesita depth
+    // (menos memoria y ancho de banda, sobre todo en GPUs tile-based). Toda la escena se dibuja en el RT HDR, que sí lo tiene.
     renderer.domElement.style.cssText = "position:absolute;inset:0;width:100%;height:100%;display:block";
     this.container.prepend(renderer.domElement);
     this.perf.attach(renderer);
@@ -347,11 +354,22 @@ export class Engine {
     this.scene.add(this.motes.points);
     this.makeBlimps();
 
-    this.applyStep(true);
+    this.applyStep();
     this.applyEnv(true);
     this.regenEnvMap();
     this.resize();
     window.addEventListener("resize", this.onResize);
+    window.visualViewport?.addEventListener("resize", this.onResize);
+    window.addEventListener("orientationchange", this.onOrient);
+    document.addEventListener("visibilitychange", this.onVisibility);
+    renderer.domElement.addEventListener("webglcontextlost", this.onCtxLost);
+    renderer.domElement.addEventListener("webglcontextrestored", this.onCtxRestored);
+    this.input.actions = {
+      camera: () => this.toggleCamera(), env: () => this.cycleEnv(), mute: () => this.toggleMute(), respawn: () => this.doRespawn(),
+      pause: () => this.pause(), resume: () => this.play(),
+      jump: () => { this.jumpPressed = true; }, slide: () => { this.crouchPressed = true; },
+    };
+    this.input.attachPad();
     document.addEventListener("pointerlockchange", this.onLockChange);
     document.addEventListener("mousemove", this.onMouse);
     window.addEventListener("keydown", this.onKeyDown);
@@ -367,6 +385,10 @@ export class Engine {
     this.world.finishWarm();
     report?.(0.95, "Primer frame");
     this.frameWarm();
+    // la ciudad (~1 900 nodos) es estática: se congela el grafo y solo se actualizan las matrices de lo que se mueve
+    // (el recorrido de updateMatrixWorld costaba ~0,5 ms/frame de hilo principal, ~20 %)
+    this.scene.updateMatrixWorld(true);
+    this.scene.matrixWorldAutoUpdate = false;
     report?.(1, "Listo");
     this.ttpMs = performance.now();
   }
@@ -402,35 +424,64 @@ export class Engine {
   }
 
   // ------------------------------------------------------------------ entrada
-  lock() {
-    this.container.requestPointerLock?.();
+  private plocked = false;
+  private ensureAudio() {
     if (!this.audio) {
       try { this.audio = new GameAudio(); this.audio.setVolume(this.volume); } catch { this.audio = null; }
-    } else this.audio.ctx.resume();
+    } else this.audio.ctx.resume().catch(() => {});
+  }
+  /** Entrar en juego con ratón (pointer lock, exactamente como antes). */
+  lock() {
+    this.container.requestPointerLock?.();
+    this.ensureAudio();
     this.audio?.setPaused(false);
   }
+  /** Entrar en juego SIN pointer lock (táctil / mando). Debe llamarse desde un gesto del usuario para desbloquear el audio. */
+  play() {
+    this.ensureAudio();
+    this.audio?.setPaused(false);
+    this.setLocked(true);
+  }
+  /** Botón de entrada de la UI: táctil → play(); PC → pointer lock. */
+  enter(touch: boolean) {
+    if (performance.now() - this.pauseT < 450) return; // el «clic» sintético del toque que acaba de pausar no debe reanudar al instante
+    if (touch) this.play(); else this.lock();
+  }
+  private pauseT = -1e9;
+  pause() {
+    this.pauseT = performance.now();
+    if (document.pointerLockElement === this.container) document.exitPointerLock?.();
+    this.setLocked(false);
+  }
+  private setLocked(v: boolean) {
+    if (v === this.locked) return;
+    this.locked = v;
+    if (v) this.attract = false;
+    else { this.keys.clear(); this.input.clearTransient(); this.audio?.setPaused(true); }
+    if (v) this.audio?.setPaused(false);
+    this.cb.onLock(v);
+  }
   private onLockChange = () => {
-    this.locked = document.pointerLockElement === this.container;
-    if (this.locked) this.attract = false;
-    if (!this.locked) { this.keys.clear(); this.audio?.setPaused(true); }
-    else this.audio?.setPaused(false);
-    this.cb.onLock(this.locked);
+    this.plocked = document.pointerLockElement === this.container;
+    if (this.plocked) this.setLocked(true);
+    else if (this.locked) this.setLocked(false);
   };
   private onMouse = (e: MouseEvent) => {
-    if (!this.locked) return;
+    if (!this.plocked) return;
     this.yaw -= e.movementX * 0.0022;
     this.pitch = clamp(this.pitch - e.movementY * 0.0022, -1.45, 1.45);
   };
   private onKeyDown = (e: KeyboardEvent) => {
     if (!this.locked) return;
+    if (e.code === "Escape" && !this.plocked) { this.pause(); return; }
     if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Tab"].includes(e.code)) e.preventDefault();
     if (e.repeat) return;
     this.keys.add(e.code);
     if (e.code === "Space") this.jumpPressed = true;
     if (e.code === "KeyC" || e.code === "ControlLeft") this.crouchPressed = true;
-    if (e.code === "KeyV") { this.fp = !this.fp; this.audio?.click(); }
-    if (e.code === "KeyT") { this.nextEnv(); this.audio?.click(); }
-    if (e.code === "KeyM") { this.audio?.setMuted(!this.audio.muted); this.hud.muted = !!this.audio?.muted; }
+    if (e.code === "KeyV") this.toggleCamera();
+    if (e.code === "KeyT") this.cycleEnv();
+    if (e.code === "KeyM") this.toggleMute();
     if (e.code === "KeyR") this.doRespawn();
     if (e.code === "Minus" || e.code === "NumpadSubtract") this.setVolume(this.volume - 0.1);
     if (e.code === "Equal" || e.code === "NumpadAdd") this.setVolume(this.volume + 0.1);
@@ -438,7 +489,43 @@ export class Engine {
   private onKeyUp = (e: KeyboardEvent) => { this.keys.delete(e.code); };
   private onWheel = (e: WheelEvent) => { if (this.locked) this.zoom = clamp(this.zoom + e.deltaY * 0.001, 0.5, 1.8); };
   private onBlur = () => { this.keys.clear(); };
-  private onResize = () => this.resize();
+  private onResize = () => {
+    if (this.rsRaf) return; // se agrupan los eventos de resize/rotación/barra del navegador en uno por frame
+    this.rsRaf = requestAnimationFrame(() => { this.rsRaf = 0; this.resize(); });
+  };
+  private onOrient = () => { this.rsT.push(window.setTimeout(this.onResize, 150), window.setTimeout(this.onResize, 500)); };
+  private rsRaf = 0;
+  private rsT: number[] = [];
+  private lastW = 0; private lastH = 0; private lastDpr = 0;
+
+  // acciones públicas (teclado, botones táctiles y mando comparten exactamente la misma implementación)
+  toggleCamera() { this.fp = !this.fp; this.audio?.click(); }
+  cycleEnv() { this.nextEnv(); this.audio?.click(); }
+  toggleMute() { this.audio?.setMuted(!this.audio.muted); this.hud.muted = !!this.audio?.muted; this.ui?.setMuted(this.hud.muted); }
+  /** Capa táctil (opcional): recibe el contexto de parkour para RESALTAR (nunca ejecutar) la acción disponible. */
+  attachTouchUI(ui: TouchUI | null) { this.ui = ui; }
+  private ui: TouchUI | null = null;
+  private prevMode = "move";
+  private tgtArr: [number, number, number] = [0, 0, 0];
+
+  // contexto WebGL perdido / restaurado: la partida (estado JS) no se pierde; los recursos GPU se recrean
+  private ctxLost = false;
+  private onCtxLost = (e: Event) => {
+    e.preventDefault();
+    this.ctxLost = true;
+    this.pause();
+    this.cb.onToast("Gráficos en pausa", "El navegador reclamó la GPU · restaurando…");
+  };
+  private onCtxRestored = () => {
+    this.ctxLost = false;
+    this.perf.resetGpu(); this.post.resetExposure();
+    this.shValid = false; this.envDirty = true; this.regenEnvMap(); // el PMREM y el shadow map eran contenido de GPU
+    this.cb.onToast("Gráficos restaurados", "Tu partida sigue donde estaba");
+  };
+  private onVisibility = () => {
+    if (document.hidden) { if (this.locked) this.pause(); this.audio?.setPaused(true); }
+    else if (this.audio && this.locked) this.audio.ctx.resume().catch(() => {});
+  };
 
   setVolume(v: number) {
     this.volume = clamp(v, 0, 1);
@@ -447,7 +534,7 @@ export class Engine {
   }
   get stats(): PerfStats { return this.perf.stats; }
 
-  private doRespawn() {
+  doRespawn() {
     const now = this.time;
     if (now - this.lastR < 1.2) this.player.respawn(this.world.spawn, this.world.spawnYaw);
     else this.player.respawn(this.lastSafe, this.yaw);
@@ -530,26 +617,21 @@ export class Engine {
   }
 
   // ------------------------------------------------------------------ tamaño / calidad
-  /** Aplica el escalón actual de la escalera de calidad (solo toca lo que cambió). */
-  private applyStep(init = false) {
-    const t = this.tier, s = LADDER[this.gov.step];
-    const bloom = Math.max(0, t.bloom - s.bloomCut);
-    const c = this.cur;
-    const prevView = c.view, prevScale = c.scale, prevBloom = c.bloom;
-    c.scale = s.scale; c.rays = t.rays && s.rays; c.fx = t.fx && s.fx; c.bloom = bloom >= 2 ? bloom : 0;
-    c.motes = Math.floor(t.motes * s.motes); c.detail = t.detail * s.detail; c.mid = t.mid * s.mid; c.shadowLive = s.shadow; c.view = t.view * s.view;
-    this.resScale = c.scale;
+  /** Fija los parámetros del nivel elegido (sin escalones ni degradación: siempre la definición completa del nivel). */
+  private applyStep() {
+    const t = this.tier, c = this.cur;
+    c.scale = 1; c.rays = t.rays; c.fx = t.fx; c.bloom = t.bloom >= 2 ? t.bloom : 0;
+    c.motes = t.motes; c.detail = t.detail; c.mid = t.mid; c.shadowLive = true; c.view = t.view;
+    this.resScale = 1;
     this.motes?.setCount(c.motes);
-    if (!init) {
-      if (c.view !== prevView) this.forceEnvApply = true;
-      if (c.scale !== prevScale || c.bloom !== prevBloom) this.resize();
-    }
   }
   private forceEnvApply = false;
 
   private resize() {
     const w = this.container.clientWidth || window.innerWidth, h = this.container.clientHeight || window.innerHeight;
     const dpr = Math.min(window.devicePixelRatio || 1, this.tier.dpr);
+    if (w === this.lastW && h === this.lastH && dpr === this.lastDpr) return; // nada cambió: no se reasigna ningún buffer
+    this.lastW = w; this.lastH = h; this.lastDpr = dpr;
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
@@ -578,8 +660,8 @@ export class Engine {
     const a = this.audio;
     const p = this.player;
     switch (e) {
-      case "jump": a?.jump(this.surface()); this.dust(0.5, 3); this.dip = -0.05; break;
-      case "land": a?.land(v, this.surface()); this.dust(clamp(v / 12, 0.3, 1.6), Math.min(14, 3 + Math.floor(v / 2))); this.shake = Math.max(this.shake, clamp(v / 40, 0, 0.5)); this.dip = Math.max(this.dip, clamp(v / 34, 0.03, 0.34)); break;
+      case "jump": a?.jump(this.surface()); this.dust(0.5, 3); this.dip = -0.05; this.input.haptic("jump"); break;
+      case "land": a?.land(v, this.surface()); this.dust(clamp(v / 12, 0.3, 1.6), Math.min(14, 3 + Math.floor(v / 2))); this.shake = Math.max(this.shake, clamp(v / 40, 0, 0.5)); this.dip = Math.max(this.dip, clamp(v / 34, 0.03, 0.34)); this.input.haptic("land", v); break;
       case "stagger": a?.land(v, this.surface()); this.shake = Math.max(this.shake, 0.6); this.dip = 0.4; break;
       case "step":
         a?.footstep(v, this.surface(), p.sprinting);
@@ -607,6 +689,9 @@ export class Engine {
     const loop = (now: number) => {
       if (this.disposed) return;
       this.raf = requestAnimationFrame(loop);
+      if (this.ctxLost) return;
+      const cap = prefs.touch.fpsCap;
+      if (cap > 0 && !this.bench && now - last < 1000 / cap - 1.5) return; // límite opcional (batería en pantallas 90/120 Hz); 0 = sin límite
       const delta = Math.max(0.01, now - last); // el timestamp de rAF puede ser anterior a performance.now(): nunca dt ≤ 0
       last = now;
       this.lastDelta = delta;
@@ -648,7 +733,7 @@ export class Engine {
       cpu50: pct(b.cpu, n, 0.5), cpu95: pct(b.cpu, n, 0.95), cpuMean: mean(b.cpu, n), gpuMs: st.gpuMs, gpuSupported: st.gpuSupported,
       calls: mean(b.calls, n), callsMax, tris: mean(b.tris, n), uploadKB: st.uploadKB, heapMB: pm ? pm.usedJSHeapSize / 1048576 : 0, heapGrowMB: pm ? (pm.usedJSHeapSize - b.heap0) / 1048576 : 0,
       geoms: this.renderer.info.memory.geometries, textures: this.renderer.info.memory.textures, programs: this.renderer.info.programs?.length ?? 0,
-      res: this.resScale, step: this.gov.step, tier: this.quality, shadowUpdates: this.perf.shadowUpdates,
+      res: this.resScale, step: 0, tier: this.quality, shadowUpdates: this.perf.shadowUpdates,
       chunksVisible: this.world.stats.visible, chunksOccluded: this.world.stats.occluded, renderer: st.renderer, route: [+p.x.toFixed(1), +p.y.toFixed(1), +p.z.toFixed(1)],
     };
     this.bench = null; this.locked = false; this.attract = true; this.keys.clear();
@@ -674,14 +759,23 @@ export class Engine {
       if (t > 1.5 + bn.envDone * 2.2 && bn.envDone < 400) { this.jumpPressed = true; bn.envDone++; }
       if (bn.cycleEnv && ((t > bn.dur * 0.35 && this.envIdx === 0) || (t > bn.dur * 0.7 && this.envIdx === 1))) this.nextEnv();
     }
-    const f = (k.has("KeyW") || k.has("ArrowUp") ? 1 : 0) - (k.has("KeyS") || k.has("ArrowDown") ? 1 : 0);
-    const r = (k.has("KeyD") || k.has("ArrowRight") ? 1 : 0) - (k.has("KeyA") || k.has("ArrowLeft") ? 1 : 0);
+    const hub = this.input;
+    hub.pollPad(dt, this.locked); // mando (solo cuesta algo si hay uno conectado)
+    if (this.locked && !bn) { // cámara táctil/mando: se consume UNA vez por frame (aceleración + suavizado mínimo)
+      hub.consumeLook(dt);
+      if (hub.dYaw !== 0 || hub.dPitch !== 0) { this.yaw += hub.dYaw; this.pitch = clamp(this.pitch + hub.dPitch, -1.45, 1.45); }
+    }
+    // teclado + analógico (táctil/mando): con solo teclado, hub.* vale 0 y el resultado es idéntico al de siempre
+    const kf = (k.has("KeyW") || k.has("ArrowUp") ? 1 : 0) - (k.has("KeyS") || k.has("ArrowDown") ? 1 : 0);
+    const kr = (k.has("KeyD") || k.has("ArrowRight") ? 1 : 0) - (k.has("KeyA") || k.has("ArrowLeft") ? 1 : 0);
+    const f = hub.touchF === 0 && hub.padF === 0 ? kf : clamp(kf + hub.touchF + hub.padF, -1, 1);
+    const r = hub.touchR === 0 && hub.padR === 0 ? kr : clamp(kr + hub.touchR + hub.padR, -1, 1);
     const inp = this.inp;
-    inp.f = f; inp.r = r; inp.sprint = k.has("ShiftLeft") || k.has("ShiftRight");
-    inp.jump = k.has("Space") || (!!bn && this.jumpPressed); inp.jumpPressed = this.jumpPressed;
-    inp.crouch = k.has("KeyC") || k.has("ControlLeft"); inp.crouchPressed = this.crouchPressed;
+    inp.f = f; inp.r = r; inp.sprint = k.has("ShiftLeft") || k.has("ShiftRight") || hub.touchSprint || hub.padSprint;
+    inp.jump = k.has("Space") || (!!bn && this.jumpPressed) || hub.jumpHeld; inp.jumpPressed = this.jumpPressed;
+    inp.crouch = k.has("KeyC") || k.has("ControlLeft") || hub.crouchHeld; inp.crouchPressed = this.crouchPressed;
     inp.yaw = this.yaw; inp.pitch = this.pitch;
-    this.jumpPressed = false; this.crouchPressed = false;
+    this.jumpPressed = false; this.crouchPressed = false; hub.jumpLatch = false; hub.crouchLatch = false;
 
     if (this.attract) this.yaw += dt * 0.06;
     if (this.locked) {
@@ -697,6 +791,14 @@ export class Engine {
         if (this.safeT > 1.0) { this.safeT = 0; this.lastSafe.copy(p.pos); }
       } else this.safeT = 0;
       this.checkBeacons();
+      // contexto para la UI táctil (solo resalta) + háptica de wallrun
+      let bits = 0;
+      if (p.mode === "wallrun") bits = CTX_WALL;
+      else if (p.mode === "move" && !p.onGround && p.vel.y < -7) bits = CTX_FALL;
+      else if (p.mode === "move" && p.onGround && p.sprinting && p.speed > 6.8) bits = CTX_RUN;
+      hub.ctx = bits; this.ui?.setContext(bits);
+      if (p.mode === "wallrun" && this.prevMode !== "wallrun") hub.haptic("wall");
+      this.prevMode = p.mode;
     }
 
     this.body.update(dt, p, this.yaw, this.pitch, this.fp, this.time);
@@ -715,6 +817,11 @@ export class Engine {
     this.forceEnvApply = false;
     this.updateLights();
     this.sky.position.copy(this.camera.position);
+    if (!this.scene.matrixWorldAutoUpdate) { // solo lo dinámico: cielo, jugador, bufanda, sol, hemisferio y partículas
+      this.sky.updateMatrixWorld(); this.body.root.updateMatrixWorld(); this.body.scarf.updateMatrixWorld();
+      this.sun.updateMatrixWorld(); this.sun.target.updateMatrixWorld(); this.hemi.updateMatrixWorld();
+      this.puffs.points.updateMatrixWorld(); this.motes.points.updateMatrixWorld();
+    }
     this.motes.mat.uniforms.uCam.value.copy(this.camera.position);
 
     this.pvm.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
@@ -736,23 +843,13 @@ export class Engine {
     this.lastCpu = performance.now() - t0;
     this.perf.frame(this.lastDelta, this.lastCpu, info.calls, info.triangles, dt);
     const s = this.perf.stats;
-    s.res = this.resScale; s.step = this.gov.step; s.tier = this.quality;
+    s.res = this.resScale; s.step = 0; s.tier = this.quality;
     s.chunksVisible = this.world.stats.visible; s.chunksOccluded = this.world.stats.occluded; s.chunksTotal = this.world.stats.chunks;
     s.geoms = this.renderer.info.memory.geometries; s.textures = this.renderer.info.memory.textures; s.programs = this.renderer.info.programs?.length ?? 0;
     if (this.bench) this.benchTick(dt, info.calls, info.triangles);
-    else this.adapt();
   }
   private inp: Inp = { f: 0, r: 0, sprint: false, jump: false, jumpPressed: false, crouch: false, crouchPressed: false, yaw: 0, pitch: 0 } as Inp;
   private wcfg = { view: 1250, mid: 280, detail: 260, cables: true, night: 0 };
-
-  /** Gobernador: mide frame-time real + trabajo CPU/GPU y desciende/asciende la escalera de calidad con histéresis. */
-  private adapt() {
-    if (this.lastDelta <= 0 || !this.running) return;
-    const st = this.perf.stats;
-    const work = Math.max(this.lastCpu, st.gpuMs);
-    const ch = this.gov.push(this.lastDelta, work, this.time);
-    if (ch !== 0) this.applyStep();
-  }
 
   private emitMovementDust(dt: number) {
     const p = this.player;
@@ -882,7 +979,7 @@ export class Engine {
       if (Math.hypot(b.pos.x - p.x, b.pos.z - p.z) < 7 && p.y > b.pos.y - 3 && p.y < b.pos.y + 8) {
         b.found = true; found++;
         (b.mat.uniforms.uColor.value as THREE.Color).set(0.25, 0.9, 1.0);
-        this.audio?.discover();
+        this.audio?.discover(); this.input.haptic("discover");
         const total = this.world.beacons.length;
         this.cb.onToast(`MIRADOR ${found}/${total}`, found === total ? "Has visto la ciudad entera. Ahora solo disfruta." : b.name);
       }
@@ -894,8 +991,7 @@ export class Engine {
   private probeSpace() {
     const p = this.player.pos, w = this.world, y0 = p.y + 1.0, y1 = p.y + 2.2;
     let sum = 0, minL = 30, minR = 30;
-    const D = [4, 9, 16, 26];
-    const dirs: [number, number][] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    const D = PROBE_D, dirs = PROBE_DIRS;
     for (let d = 0; d < 4; d++) {
       let dist = 30;
       for (let k = 0; k < D.length; k++) {
@@ -923,7 +1019,7 @@ export class Engine {
     for (const b of this.world.beacons) {
       if (b.found) continue;
       const d = b.pos.distanceTo(p.pos);
-      if (d < best) { best = d; target = [b.pos.x, b.pos.y + 4, b.pos.z]; }
+      if (d < best) { best = d; const t = this.tgtArr; t[0] = b.pos.x; t[1] = b.pos.y + 4; t[2] = b.pos.z; target = t; }
     }
     const cosP = Math.cos(this.pitch);
     const s = this.audioState;
@@ -949,7 +1045,7 @@ export class Engine {
     h.heading = ((Math.atan2(fx, -fz) * 180) / Math.PI + 360) % 360;
     h.mode = p.mode === "move" ? (p.onGround ? (p.crouching ? "agachado" : p.sprinting ? "sprint" : p.speed > 0.5 ? "carrera" : "quieto") : "aire") : p.mode === "wallrun" ? (p.wallClimb ? "trepa de pared" : "carrera en pared") : p.mode === "slide" ? "deslizamiento" : p.mode === "roll" ? "voltereta" : "trepa";
     h.envName = ENVS[this.envIdx].name;
-    h.fp = this.fp; h.res = this.resScale; h.step = this.gov.step; h.tier = this.quality;
+    h.fp = this.fp; h.res = this.resScale; h.step = 0; h.tier = this.quality;
     this.hudFpsAcc += dt; this.hudFrames++;
     if (this.hudFpsAcc > 0.5) { h.fps = this.hudFrames / this.hudFpsAcc; this.hudFpsAcc = 0; this.hudFrames = 0; }
     let best: (typeof this.world.beacons)[number] | null = null, bd = 1e9;
@@ -970,6 +1066,13 @@ export class Engine {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
     window.removeEventListener("resize", this.onResize);
+    window.visualViewport?.removeEventListener("resize", this.onResize);
+    window.removeEventListener("orientationchange", this.onOrient);
+    document.removeEventListener("visibilitychange", this.onVisibility);
+    this.renderer?.domElement.removeEventListener("webglcontextlost", this.onCtxLost);
+    this.renderer?.domElement.removeEventListener("webglcontextrestored", this.onCtxRestored);
+    cancelAnimationFrame(this.rsRaf); for (const t of this.rsT) clearTimeout(t);
+    this.input.detachPad(); this.input.actions = null; this.ui = null;
     document.removeEventListener("pointerlockchange", this.onLockChange);
     document.removeEventListener("mousemove", this.onMouse);
     window.removeEventListener("keydown", this.onKeyDown);
@@ -979,7 +1082,9 @@ export class Engine {
     if (document.pointerLockElement === this.container) document.exitPointerLock();
     this.audio?.ctx.close().catch(() => {});
     this.post?.dispose();
+    this.envRT?.dispose(); this.pmrem?.dispose();
     this.renderer?.dispose();
+    this.renderer?.forceContextLoss(); // libera la memoria de GPU al instante (reinicios / cambio de calidad sin fugas de contextos)
     this.renderer?.domElement.remove();
   }
 }

@@ -1,0 +1,44 @@
+.tc-root{position:fixed;inset:0;z-index:50;display:none;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;overscroll-behavior:none;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#fff;--op:.8;--R:64px;contain:layout style}
+.tc-root.show{display:block}
+.tc-root.edit{background:rgba(0,0,0,.5)}
+.tc-probe{position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
+
+/* ---- botones: el elemento (zona táctil) es ~30 % mayor que la cara dibujada ---- */
+.tc-btn{position:absolute;display:flex;align-items:center;justify-content:center;transform:translate(-50%,-50%);touch-action:none;border-radius:50%}
+.tc-face{width:76.9%;height:76.9%;border-radius:50%;box-sizing:border-box;border:2px solid rgba(255,255,255,.6);background:rgba(10,11,13,.42);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;opacity:var(--bo,var(--op));transition:transform .07s ease-out,background .07s,border-color .07s,box-shadow .12s,opacity .1s;will-change:transform;pointer-events:none}
+.tc-face svg{width:46%;height:46%;stroke:currentColor;fill:none;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round}
+.tc-face b{font-size:9px;font-weight:800;letter-spacing:.14em;line-height:1;opacity:.9}
+.tc-btn.sm .tc-face svg{width:56%;height:56%}
+.tc-btn.sm .tc-face b{display:none}
+.tc-btn.on .tc-face{transform:scale(.9);opacity:1;background:rgba(255,106,43,.62);border-color:#ff6a2b;box-shadow:0 0 0 3px rgba(255,106,43,.25),0 0 22px rgba(255,106,43,.55)}
+.tc-btn.act .tc-face{opacity:1;background:rgba(255,106,43,.34);border-color:#ff9a3c;box-shadow:0 0 14px rgba(255,154,60,.45)}
+.tc-btn.arming .tc-face{border-color:#ff9a3c;background:conic-gradient(rgba(255,106,43,.7) var(--p,0deg),rgba(10,11,13,.42) 0)}
+.tc-btn.hint .tc-face{opacity:1;border-color:#ffb066;animation:tc-pulse .6s ease-in-out infinite alternate}
+@keyframes tc-pulse{from{box-shadow:0 0 0 0 rgba(255,154,60,.0)}to{box-shadow:0 0 0 7px rgba(255,154,60,.35)}}
+.hc .tc-face{background:rgba(0,0,0,.78);border-color:#fff;border-width:3px;opacity:1}
+.hc .tc-face b{font-size:10px}
+.edit .tc-btn{outline:2px dashed rgba(255,255,255,.4);outline-offset:-6px}
+.edit .tc-btn.sel{outline:3px solid #ff6a2b}
+.edit .tc-face{opacity:1}
+
+/* ---- joystick flotante ---- */
+.tc-stick{position:absolute;left:0;top:0;width:0;height:0;display:none;pointer-events:none}
+.tc-stick.show{display:block}
+.tc-ring{position:absolute;left:calc(var(--R)*-1);top:calc(var(--R)*-1);width:calc(var(--R)*2);height:calc(var(--R)*2);box-sizing:border-box;border-radius:50%;border:2px solid rgba(255,255,255,.5);background:radial-gradient(circle,rgba(255,255,255,.05) 55%,rgba(255,255,255,.14) 100%);opacity:calc(var(--op) + .1)}
+.tc-ring::after{content:"";position:absolute;inset:-2px;border-radius:50%;border:2px solid transparent;transition:border-color .1s}
+.tc-stick.sprint .tc-ring::after{border-color:#ff6a2b;box-shadow:0 0 18px rgba(255,106,43,.55)}
+.tc-knob{position:absolute;left:calc(var(--R)*-.45);top:calc(var(--R)*-.45);width:calc(var(--R)*.9);height:calc(var(--R)*.9);border-radius:50%;background:rgba(255,255,255,.55);border:2px solid rgba(255,255,255,.9);box-sizing:border-box;will-change:transform;opacity:calc(var(--op) + .1)}
+.tc-stick.sprint .tc-knob{background:rgba(255,106,43,.8);border-color:#ffb27f}
+.hc .tc-ring{border-color:#fff;border-width:3px;background:rgba(0,0,0,.35)}
+.hc .tc-knob{background:#fff}
+
+/* ---- tutorial / avisos ---- */
+.tc-tip{position:absolute;left:50%;top:22%;transform:translateX(-50%);max-width:min(80vw,520px);padding:8px 14px;border-left:3px solid #ff6a2b;background:rgba(0,0,0,.62);font-size:12px;line-height:1.35;letter-spacing:.04em;text-transform:uppercase;text-align:left;pointer-events:none;opacity:0;transition:opacity .3s}
+.tc-tip.show{opacity:1}
+.tc-tip button{pointer-events:auto;margin-left:10px;border:1px solid rgba(255,255,255,.4);background:transparent;color:#fff;font:inherit;font-size:10px;padding:3px 8px;letter-spacing:.12em}
+.tc-edit{position:absolute;left:50%;top:max(10px,env(safe-area-inset-top));transform:translateX(-50%);display:flex;flex-wrap:wrap;justify-content:center;gap:6px;padding:8px;max-width:96vw;background:rgba(0,0,0,.75);border:1px solid rgba(255,255,255,.25);pointer-events:auto;touch-action:manipulation}
+.tc-edit span{align-self:center;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:#ff9a3c;padding:0 6px}
+.tc-edit button{min-width:44px;min-height:40px;padding:0 12px;border:1px solid rgba(255,255,255,.4);background:rgba(255,255,255,.08);color:#fff;font:inherit;font-size:12px;letter-spacing:.08em;text-transform:uppercase}
+.tc-edit button.pri{background:#ff6a2b;color:#000;border-color:#ff6a2b;font-weight:800}
+.tc-edit button:active{background:rgba(255,106,43,.5)}
+@media (prefers-reduced-motion:reduce){.tc-btn.hint .tc-face{animation:none;box-shadow:0 0 0 4px rgba(255,154,60,.4)}}

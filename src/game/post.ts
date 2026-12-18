@@ -194,7 +194,7 @@ export class PostFX {
     const iw = Math.max(2, Math.round(dispW * scale)), ih = Math.max(2, Math.round(dispH * scale));
     if (!this.sceneRT || samples !== this.samples) {
       this.sceneRT?.dispose();
-      this.sceneRT = new THREE.WebGLRenderTarget(iw, ih, { type: THREE.HalfFloatType, samples, depthBuffer: true, generateMipmaps: false });
+      this.sceneRT = new THREE.WebGLRenderTarget(iw, ih, { type: THREE.HalfFloatType, samples, depthBuffer: true, generateMipmaps: false, resolveDepthBuffer: false }); // el depth no se vuelve a leer: se evita el blit/resolve de profundidad MSAA (ancho de banda, sobre todo en GPUs tile-based)
       this.sceneRT.texture.minFilter = THREE.LinearFilter; this.sceneRT.texture.magFilter = THREE.LinearFilter;
       this.samples = samples;
     } else if (iw !== this.iw || ih !== this.ih) this.sceneRT.setSize(iw, ih);
@@ -216,6 +216,9 @@ export class PostFX {
     (this.mComp.uniforms.uTexel.value as THREE.Vector2).set(1 / iw, 1 / ih);
     this.mComp.uniforms.uAspect.value = dispW / dispH;
   }
+
+  /** Tras perder/restaurar el contexto WebGL: el RT 1×1 de exposición se reinicia (adaptación instantánea, sin parpadeo). */
+  resetExposure() { this.expInit = false; }
 
   private run(mat: THREE.ShaderMaterial, target: THREE.WebGLRenderTarget | null) {
     this.quad.material = mat;

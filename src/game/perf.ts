@@ -64,6 +64,11 @@ export class PerfMonitor {
     this.stats.webgpu = typeof navigator !== "undefined" && "gpu" in navigator;
   }
 
+  /** Contexto perdido/restaurado: las queries antiguas ya no existen. */
+  resetGpu() { this.pool = [null, null, null, null]; this.inflight = [false, false, false, false]; this.active = false; this.gn = 0; this.gi = 0;
+    if (this.gl) { try { this.ext = (this.gl.getExtension("EXT_disjoint_timer_query_webgl2") as typeof this.ext) ?? null; } catch { this.ext = null; } } // las extensiones hay que pedirlas de nuevo en el contexto restaurado
+  }
+
   gpuBegin() {
     const gl = this.gl, e = this.ext;
     if (!gl || !e || this.active) return;
