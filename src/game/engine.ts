@@ -3,7 +3,7 @@ import { World } from "./world";
 import { Player, type Inp } from "./player";
 import { Body } from "./body";
 import { GameAudio } from "./audio";
-import { SKY_UNIFORMS, makeConcrete, makeSkyMaterial, shared, MAP_HALF, PITCH, BLOCKS } from "./materials";
+import { SKY_UNIFORMS, makeSkyMaterial, shared, MAP_HALF, PITCH, BLOCKS } from "./materials";
 import { ATMOS, withAtmos } from "./atmosphere";
 import { PostFX } from "./post";
 import { PerfMonitor, type PerfStats } from "./perf";
@@ -12,8 +12,7 @@ import { InputHub, CTX_FALL, CTX_RUN, CTX_WALL } from "./input";
 import { prefs } from "./prefs";
 import { TRAFFIC_UNIFORMS } from "./cityfx";
 import { clamp } from "./rng";
-import { OPT, DEBUG } from "./opt";
-import { DebugTools } from "./debug";
+import { OPT } from "./opt";
 
 export type Quality = QualityId;
 
@@ -201,6 +200,7 @@ export class Engine {
   private pmrem!: THREE.PMREMGenerator;
   private envRT: THREE.WebGLRenderTarget | null = null;
   private sun = new THREE.DirectionalLight(0xffffff, 3);
+  private sun2 = new THREE.DirectionalLight(0x000000, 0); // cascada de sombra lejana (sin aporte de luz)
   private hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.7);
   private fog = new THREE.FogExp2(0xaaaaaa, 0.001);
   private world!: World;
@@ -213,8 +213,6 @@ export class Engine {
   private raf = 0;
   private running = false;
   private disposed = false;
-  private frustum = new THREE.Frustum();
-  private pvm = new THREE.Matrix4();
 
   // cámara
   private yaw = 0;
@@ -248,10 +246,10 @@ export class Engine {
 
   // sombras cacheadas
   private shadowsOn = false;
-  private shC = new THREE.Vector3();
-  private shSun = new THREE.Vector3(0, -1, 0);
-  private shValid = false;
-  private shadowFrame = false;
+  private shCN = new THREE.Vector3(); private shCF = new THREE.Vector3();
+  private shSunN = new THREE.Vector3(0, -1, 0); private shSunF = new THREE.Vector3(0, -1, 0);
+  private shValidN = false; private shValidF = false;
+  private shDirtyN = false; private shDirtyF = false;
   private tmpR = new THREE.Vector3();
   private tmpU = new THREE.Vector3();
 
@@ -303,18 +301,23 @@ export class Engine {
     this.perf.attach(renderer);
     this.post = new PostFX(renderer);
     this.shadowsOn = q.shadow > 0;
+    this.hookShadowPass();
 
     this.scene.add(this.camera);
     this.scene.fog = this.fog;
     this.scene.add(this.hemi);
-    this.sun.castShadow = q.shadow > 0;
-    if (q.shadow > 0) {
-      this.sun.shadow.mapSize.set(q.shadow, q.shadow);
-      const c = this.sun.shadow.camera;
-      c.left = -q.extent; c.right = q.extent; c.top = q.extent; c.bottom = -q.extent; c.near = 1; c.far = 700;
-      this.sun.shadow.bias = -0.0004; this.sun.shadow.normalBias = 0.06;
+    // Sombras en dos cascadas cacheadas (cercana nítida + lejana ancha), ambas con el mismo sol; se redibujan solo cuando hace falta.
+    for (const [light, ex] of [[this.sun, q.extent], [this.sun2, q.extent * 5]] as [THREE.DirectionalLight, number][]) {
+      light.castShadow = q.shadow > 0;
+      if (q.shadow > 0) {
+        light.shadow.mapSize.set(q.shadow, q.shadow);
+        const c = light.shadow.camera;
+        c.left = -ex; c.right = ex; c.top = ex; c.bottom = -ex; c.near = 1; c.far = 4000;
+        light.shadow.autoUpdate = false;
+        light.shadow.bias = -0.0001; light.shadow.normalBias = light === this.sun ? 0.06 : 0.3;
+      }
     }
-    this.scene.add(this.sun, this.sun.target);
+    this.scene.add(this.sun, this.sun.target, this.sun2, this.sun2.target);
 
     // cielo
     const skyMat = makeSkyMaterial();
@@ -322,21 +325,13 @@ export class Engine {
     // Orden de dibujo (opacos): ciudad cercana (0) → gigantes lejanos (1) → suelo (2) → cielo (3).
     // Antes: cielo (-1000) y suelo (material.id menor) se sombreaban ENTEROS primero y los edificios los tapaban después.
     // El cielo ya fuerza z = w (profundidad 1.0) y no escribe depth, así que al final solo pinta los píxeles que quedan libres.
-    this.sky.renderOrder = OPT.order ? 3 : -1000; this.sky.frustumCulled = false;
+    this.sky.renderOrder = OPT.order ? 20 : -1000; this.sky.frustumCulled = false;
     this.scene.add(this.sky);
     this.skyProbe = new THREE.Mesh(new THREE.SphereGeometry(100, 32, 16), skyMat);
     this.skyScene.add(this.skyProbe);
     this.pmrem = new THREE.PMREMGenerator(renderer);
 
-    // suelo
-    const ground = new THREE.Mesh(new THREE.PlaneGeometry(9000, 9000), makeConcrete(tierId === "low", true));
-    ground.rotation.x = -Math.PI / 2;
-    ground.receiveShadow = true;
-    ground.renderOrder = OPT.order ? 2 : 0;
-    this.scene.add(ground);
-
     // mundo (generación progresiva: cede el hilo cada ~9 ms y reporta progreso real)
-    if (DEBUG) World.keepBuilder = true; // el informe de estructuras invisibles necesita las listas de render previas a la poda
     this.world = new World(tierId === "low", q.shadow > 0);
     await this.world.build((f, l) => report?.(0.04 + f * 0.8, l));
     this.scene.add(this.world.group);
@@ -398,7 +393,6 @@ export class Engine {
     this.scene.matrixWorldAutoUpdate = false;
     report?.(1, "Listo");
     this.ttpMs = performance.now();
-    if (DEBUG) this.dbg = new DebugTools(this);
   }
 
   /** Dos frames de calentamiento (sombras, exposición automática, post) para que el primer frame visible sea el definitivo. */
@@ -427,7 +421,7 @@ export class Engine {
       g.traverse((o) => { o.matrixAutoUpdate = o === g; });
       g.frustumCulled = true;
       this.scene.add(g);
-      this.blimps.push({ g, r: 380 + i * 230, a: Math.random() * 6.28, s: (0.012 + i * 0.002) * (i % 2 ? -1 : 1), y: 190 + i * 45, cx: (Math.random() - 0.5) * 300, cz: (Math.random() - 0.5) * 300 });
+      this.blimps.push({ g, r: 300 + i * 170, a: Math.random() * 6.28, s: (0.012 + i * 0.002) * (i % 2 ? -1 : 1), y: 190 + i * 45, cx: (Math.random() - 0.5) * 200, cz: (Math.random() - 0.5) * 200 });
     }
   }
 
@@ -527,7 +521,7 @@ export class Engine {
   private onCtxRestored = () => {
     this.ctxLost = false;
     this.perf.resetGpu(); this.post.resetExposure();
-    this.shValid = false; this.envDirty = true; this.regenEnvMap(); // el PMREM y el shadow map eran contenido de GPU
+    this.shValidN = this.shValidF = false; this.envDirty = true; this.regenEnvMap(); // el PMREM y el shadow map eran contenido de GPU
     this.cb.onToast("Gráficos restaurados", "Tu partida sigue donde estaba");
   };
   private onVisibility = () => {
@@ -562,7 +556,7 @@ export class Engine {
     this.envIdx = ((i % ENVS.length) + ENVS.length) % ENVS.length;
     this.envT = 1; this.envCur = cloneEnv(ENVS[this.envIdx]); this.envFrom = cloneEnv(this.envCur);
     this.envDirty = true; this.lastEnvGen = -9;
-    this.applyEnv(true); this.shValid = false;
+    this.applyEnv(true); this.shValidN = this.shValidF = false;
   }
 
   private applyEnv(force = false) {
@@ -591,6 +585,7 @@ export class Engine {
     shared.uSunW.value.copy(this.sunDir);
     shared.uSkyTint.value.copy(e.horizon).lerp(e.zenith, 0.65);
     this.sun.color.copy(e.sunColor);
+    this.sun2.color.setRGB(0, 0, 0); this.sun2.intensity = 0;
     this.sun.intensity = e.sunI * (e.elev < 0.02 ? Math.max(0, (e.elev + 0.05) / 0.07) : 1);
     this.hemi.color.copy(e.hemiSky); this.hemi.groundColor.copy(e.hemiGround); this.hemi.intensity = e.hemiI * 0.95;
     this.fog.color.copy(e.fog).lerp(e.horizon, 0.25);
@@ -827,16 +822,15 @@ export class Engine {
     this.sky.position.copy(this.camera.position);
     if (!this.scene.matrixWorldAutoUpdate) { // solo lo dinámico: cielo, jugador, bufanda, sol, hemisferio y partículas
       this.sky.updateMatrixWorld(); this.body.root.updateMatrixWorld(); this.body.scarf.updateMatrixWorld();
-      this.sun.updateMatrixWorld(); this.sun.target.updateMatrixWorld(); this.hemi.updateMatrixWorld();
+      this.sun.updateMatrixWorld(); this.sun.target.updateMatrixWorld(); this.sun2.updateMatrixWorld(); this.sun2.target.updateMatrixWorld(); this.hemi.updateMatrixWorld();
       this.puffs.points.updateMatrixWorld(); this.motes.points.updateMatrixWorld();
     }
     this.motes.mat.uniforms.uCam.value.copy(this.camera.position);
 
-    this.pvm.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
-    this.frustum.setFromProjectionMatrix(this.pvm);
     const wc = this.wcfg;
     wc.view = this.cur.view; wc.mid = this.cur.mid; wc.detail = this.cur.detail; wc.cables = this.tier.cables; wc.night = this.envCur.night; wc.fogDen = this.fog.density;
-    this.world.update(this.camera.position, this.frustum, wc, this.shadowFrame);
+    this.world.update(this.camera.position, wc);
+    this.renderShadows();
     if (this.world.fx) this.world.fx.traffic.geometry.setDrawRange(0, Math.floor(this.tier.traffic * 2800) & ~1);
 
     this.updatePost(dt);
@@ -844,9 +838,7 @@ export class Engine {
     this.updateHud(dt);
 
     this.perf.gpuBegin();
-    const od = this.dbg?.beginOverdraw() ?? false; // mapa de overdraw (solo ?debug=1): material aditivo constante en toda la escena
     this.post.render(this.scene, this.camera, dt, 1.2);
-    if (od) this.dbg!.endOverdraw();
     this.perf.gpuEnd();
 
     const info = this.renderer.info.render;
@@ -857,18 +849,16 @@ export class Engine {
     s.chunksVisible = this.world.stats.visible; s.chunksOccluded = this.world.stats.occluded; s.chunksTotal = this.world.stats.chunks;
     s.geoms = this.renderer.info.memory.geometries; s.textures = this.renderer.info.memory.textures; s.programs = this.renderer.info.programs?.length ?? 0;
     if (this.bench) this.benchTick(dt, info.calls, info.triangles);
-    this.dbg?.afterFrame(dt);
   }
   private inp: Inp = { f: 0, r: 0, sprint: false, jump: false, jumpPressed: false, crouch: false, crouchPressed: false, yaw: 0, pitch: 0 } as Inp;
   private wcfg = { view: 1250, mid: 280, detail: 260, cables: true, night: 0, fogDen: 0 };
-  dbg: DebugTools | null = null;
   /** Acceso interno para el modo debug / herramientas de medida (no se usa en el juego normal). */
   get internals() {
     return {
       renderer: this.renderer, scene: this.scene, camera: this.camera, world: this.world, player: this.player, post: this.post, sky: this.sky,
       frame: (dt: number) => this.frame(dt), setEnv: (i: number) => this.setEnv(i), resetCamera: (yaw: number, pitch: number) => {
         this.yaw = yaw; this.pitch = pitch; this.pivotY = 0; this.shake = 0; this.camDist = 4.2; this.fov = 58; this.roll = 0; this.dip = 0; this.bob = 0;
-        this.post.resetExposure(); this.shValid = false;
+        this.post.resetExposure(); this.shValidN = this.shValidF = false;
       },
       fog: this.fog, perf: this.perf, tierName: () => this.quality, view: () => this.cur.view,
       stopLoop: () => { cancelAnimationFrame(this.raf); this.attract = false; this.locked = false; },
@@ -906,33 +896,50 @@ export class Engine {
     void dt;
   }
 
+  /**
+   * Coloca una cascada de sombra: centro ajustado a la rejilla de texels (sin parpadeo) y profundidad que abarca TODO el volumen del mapa
+   * a lo largo del rayo del sol. Con el sol bajo, una torre de 100 m proyecta >700 m de sombra y el emisor puede estar a >1 km:
+   * el near/far fijo anterior (luz a 320 m) recortaba esas torres y sus sombras salían cortadas.
+   */
+  private fitShadow(light: THREE.DirectionalLight, ex: number, tgt: THREE.Vector3, L: THREE.Vector3, biasWorld: number) {
+    const texel = (2 * ex) / this.tier.shadow;
+    const right = this.tmpR.set(0, 1, 0).cross(L).normalize();
+    const up2 = this.tmpU.crossVectors(L, right).normalize();
+    const tx = Math.round(tgt.dot(right) / texel) * texel;
+    const ty = Math.round(tgt.dot(up2) / texel) * texel;
+    const tz = tgt.dot(L);
+    const t = right.multiplyScalar(tx).add(up2.multiplyScalar(ty)).add(this.tmpV.copy(L).multiplyScalar(tz));
+    const B = MAP_HALF + 40, YM = 330;
+    const ax = (p: number, d: number, lo: number, hi: number) => (d > 1e-6 ? (hi - p) / d : d < -1e-6 ? (lo - p) / d : Infinity);
+    const exit = (dx: number, dy: number, dz: number) => Math.min(ax(t.x, dx, -B, B), ax(t.y, dy, 0, YM), ax(t.z, dz, -B, B));
+    const toSun = clamp(exit(L.x, L.y, L.z), 80, 4500), toBack = clamp(exit(-L.x, -L.y, -L.z), 80, 4500);
+    const dl = toSun + 30, far = dl + toBack + 30;
+    light.target.position.copy(t);
+    light.position.copy(t).addScaledVector(L, dl);
+    const c = light.shadow.camera;
+    c.near = 1; c.far = far; c.updateProjectionMatrix();
+    light.shadow.bias = -biasWorld / (far - 1); // sesgo constante en METROS aunque cambie el rango de profundidad
+    light.target.updateMatrixWorld(); light.updateMatrixWorld();
+  }
+
   private updateLights() {
     const tgt = this.player.pos, L = this.sunDir;
-    this.shadowFrame = false;
     if (!this.shadowsOn) {
       this.sun.target.position.copy(tgt);
       this.sun.position.copy(tgt).addScaledVector(L, 320);
       this.sun.target.updateMatrixWorld();
     } else {
-      const ex = this.tier.extent;
-      const texel = (2 * ex) / this.tier.shadow;
-      const dirChanged = this.shSun.distanceToSquared(L) > 2e-7;
-      const moved = Math.hypot(tgt.x - this.shC.x, tgt.z - this.shC.z) > ex * (this.cur.shadowLive ? 0.3 : 0.6);
-      if (!this.shValid || dirChanged || moved) {
-        // el centro se ajusta a la rejilla de texels (sin parpadeo) y la sombra queda CACHEADA hasta el próximo cambio
-        const right = this.tmpR.set(0, 1, 0).cross(L).normalize();
-        const up2 = this.tmpU.crossVectors(L, right).normalize();
-        const tx = Math.round(tgt.dot(right) / texel) * texel;
-        const ty = Math.round(tgt.dot(up2) / texel) * texel;
-        const tz = tgt.dot(L);
-        const t = right.multiplyScalar(tx).add(up2.multiplyScalar(ty)).add(this.tmpV.copy(L).multiplyScalar(tz));
-        this.sun.target.position.copy(t);
-        this.sun.position.copy(t).addScaledVector(L, 320);
-        this.sun.target.updateMatrixWorld();
-        this.shC.copy(tgt); this.shSun.copy(L); this.shValid = true;
-        this.renderer.shadowMap.needsUpdate = true;
-        this.shadowFrame = true;
+      const ex = this.tier.extent, fx = ex * 5;
+      this.shDirtyN = !this.shValidN || this.shSunN.distanceToSquared(L) > 2e-7 || Math.hypot(tgt.x - this.shCN.x, tgt.z - this.shCN.z) > ex * 0.3;
+      if (this.shDirtyN) {
+        this.fitShadow(this.sun, ex, tgt, L, 0.28);
+        this.shCN.copy(tgt); this.shSunN.copy(L); this.shValidN = true;
         this.perf.shadowUpdates++;
+      }
+      this.shDirtyF = !this.shValidF || this.shSunF.distanceToSquared(L) > 2e-5 || Math.hypot(tgt.x - this.shCF.x, tgt.z - this.shCF.z) > fx * 0.2;
+      if (this.shDirtyF) {
+        this.fitShadow(this.sun2, fx, tgt, L, 0.9);
+        this.shCF.copy(tgt); this.shSunF.copy(L); this.shValidF = true;
       }
     }
     // sombra analítica del jugador (cápsula contra el sol): barata, siempre dinámica, independiente del shadow map cacheado
@@ -940,6 +947,27 @@ export class Engine {
     shared.uCapA.value.set(p.pos.x, p.pos.y + 0.32, p.pos.z);
     shared.uCapB.value.set(p.pos.x, p.pos.y + (low ? 0.75 : 1.5), p.pos.z);
     shared.uCapR.value = this.envCur.sunI * (this.envCur.elev > -0.02 ? 1 : 0) > 0.05 ? 0.3 : 0;
+  }
+
+  /**
+   * Pase de sombras cacheado con emisores propios: three lo ejecuta dentro de renderer.render (ahí existe el estado de render); lo envolvemos
+   * para que, SOLO cuando toca redibujar, entren todos los chunks que proyectan sombra, vea o no la cámara, y luego se restauren sus flags.
+   */
+  private hookShadowPass() {
+    const sm = this.renderer.shadowMap;
+    const orig = sm.render.bind(sm);
+    sm.render = (lights, scene, camera) => {
+      if (!sm.needsUpdate) { orig(lights, scene, camera); return; }
+      this.world.beginShadowPass();
+      orig(lights, scene, camera);
+      this.world.endShadowPass();
+    };
+  }
+  private renderShadows() {
+    if (!this.shadowsOn || (!this.shDirtyN && !this.shDirtyF)) return;
+    this.sun.shadow.needsUpdate = this.shDirtyN; this.sun2.shadow.needsUpdate = this.shDirtyF;
+    this.renderer.shadowMap.needsUpdate = true;
+    this.shDirtyN = this.shDirtyF = false;
   }
 
   // ------------------------------------------------------------------ cámara
@@ -992,6 +1020,9 @@ export class Engine {
       const rx = Math.cos(this.yaw) * 0.5 * Math.min(1, this.camDist / 2), rz = -Math.sin(this.yaw) * 0.5 * Math.min(1, this.camDist / 2);
       cam.position.set(px - fx * this.camDist + rx, Math.max(0.3, py - fy * this.camDist + 0.18 - this.dip * 0.35), pz - fz * this.camDist + rz);
     }
+    // el near plane nunca puede cortar un muro (se vería el interior hueco): esfera de seguridad = esquina del near plane + margen
+    const th = Math.tan((cam.fov * Math.PI) / 360);
+    this.world.clearCamera(cam.position, cam.near * Math.sqrt(1 + th * th * (1 + cam.aspect * cam.aspect)) + 0.04);
   }
 
   // ------------------------------------------------------------------ miradores

@@ -438,8 +438,9 @@ float sqw(float x, float p, float duty, float fw){
  * lod 0 = anillo cercano (interiores con parallax, grietas, desgaste, FBM de 4 octavas)
  * lod 1 = anillo medio  (materiales simplificados: sin interiores/grietas, ruido barato)
  */
-export function makeConcrete(low: boolean, ground = false, lod = 0): THREE.MeshStandardMaterial {
-  const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, metalness: 0.0 });
+export function makeConcrete(low: boolean, ground = false, lod = 0, merged = false): THREE.MeshStandardMaterial {
+  // merged = true: malla por chunk con SOLO las caras visibles (atributos por vértice aSize/aLoc/color); false = instanciada (detalle cercano)
+  const m = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.9, metalness: 0.0, vertexColors: merged });
   m.onBeforeCompile = (sh) => {
     atmos(sh);
     sh.uniforms.uNight = shared.uNight;
@@ -455,11 +456,19 @@ export function makeConcrete(low: boolean, ground = false, lod = 0): THREE.MeshS
         "#include <common>",
         `#include <common>
         varying vec3 vWPos; varying vec3 vWNor; varying vec3 vLocal; varying vec3 vSize; varying float vStyle;
-        ${ground ? "" : "attribute float aStyle;"}`
+        ${ground ? "" : merged ? "attribute vec3 aSize; attribute vec4 aLoc;" : "attribute float aStyle;"}`
       )
       .replace(
         "#include <begin_vertex>",
-        `#include <begin_vertex>
+        merged
+          ? `#include <begin_vertex>
+        vec4 wp4 = modelMatrix * vec4(transformed, 1.0);
+        vWPos = wp4.xyz;
+        vWNor = normalize(mat3(modelMatrix) * normal);
+        vSize = aSize;
+        vLocal = aLoc.xyz * 0.5;
+        vStyle = floor(aLoc.w * 127.0 + 0.5);`
+          : `#include <begin_vertex>
         vec4 wp4 = vec4(transformed, 1.0);
         vSize = vec3(1.0);
         #ifdef USE_INSTANCING
@@ -507,7 +516,8 @@ export function makeConcrete(low: boolean, ground = false, lod = 0): THREE.MeshS
           vec3 R1 = cross(sY, normal); vec3 R2 = cross(normal, sX);
           float fDet = dot(sX, R1) * faceDirection;
           vec3 grad = sign(fDet) * (dh.x*R1 + dh.y*R2);
-          normal = normalize(abs(fDet)*normal - grad);
+          vec3 nn = abs(fDet)*normal - grad; float nl2 = dot(nn, nn);
+          if (nl2 > 1e-20) normal = nn * inversesqrt(nl2); // derivadas degeneradas (fDet = 0) → se conserva la normal geométrica, nunca NaN
         }`
       )
       .replace(
@@ -522,7 +532,7 @@ export function makeConcrete(low: boolean, ground = false, lod = 0): THREE.MeshS
       )
       .replace("#include <emissivemap_fragment>", `#include <emissivemap_fragment>\ntotalEmissiveRadiance += gEmit;`);
   };
-  m.customProgramCacheKey = () => `concrete-${low}-${ground}-${lod}-${OPT.shaderAA ? "aa" : "raw"}`;
+  m.customProgramCacheKey = () => `concrete-${low}-${ground}-${lod}-${merged}-${OPT.shaderAA ? "aa" : "raw"}`;
   return m;
 }
 

@@ -76,7 +76,13 @@ Requieren `playwright` y `pngjs` instalados **fuera** del proyecto (`NODE_PATH`)
 Detalle de cambios, mediciones y límites: `docs/optimizacion-v2/INFORME.md`. El informe de la versión anterior sigue en `docs/RENDIMIENTO.md`.
 
 
-## Optimización v3 (orden de dibujo, geometría invisible, niebla, anti-alias de shader)
+## Correcciones v4 (suelo, solidez, límite del mapa, sombras)
 
-Todo detrás de flags A/B: `?opt=none` (versión anterior), `?off=order,prune,fogCull,farCheap,shaderAA,skylineFix,emisOffset,shadowTrim`, `?debug=1` (panel de medida/diagnóstico).
-Informe, tablas y cómo reproducir: `docs/optimizacion-v3/INFORME.md`. Tests: `npx tsx tests/ab.test.ts` (bx/query/trayectoria/rayos), `tests/shaders.ts`, `tests/overdraw-sim.ts`, `tests/invisibles.ts`.
+Detalle completo en `docs/CORRECCIONES.md`. Resumen:
+
+1. **Bajo los edificios**: el suelo es ahora una malla recortada por las huellas de todo lo apoyado en y = 0 (≈53 000 trozos, losetas de 48 m); no existe suelo bajo edificios ni fuera del muro. Los sólidos son mallas por chunk con **solo las caras visibles** (se descartan caras cubiertas, bases sobre el suelo y caras coplanares duplicadas). La cámara se aparta de cualquier sólido (esfera = esquina del near plane + margen), así que nunca se ve el interior hueco.
+2. **Transparencias/desapariciones**: causa real = oclusión por mapa de alturas (ocultaba chunks enteros con coronas, antenas, viaductos y cajas que sobresalen del chunk aún visibles) → eliminada; ahora la visibilidad es solo rango de niebla (0,1 %) + frustum real por malla, con orden cerca→lejos por anillos para conservar early-Z. Se corrigió además un NaN en el bump (`normalize(0)`) y el z-fighting entre caras coplanares.
+3. **Nada fuera del muro**: eliminados skyline falso, 46 gigantes, torres/balizas lejanas y suelo exterior; dirigibles confinados al interior.
+4. **Sombras**: pase de sombras propio con todos los emisores, profundidad que abarca todo el mapa (sol bajo → sombras largas ya no se recortan), **dos cascadas cacheadas** (cercana nítida ±extent + lejana ±5·extent) con mezcla suave, sesgo constante en metros.
+
+`?off=order,fogCull,shaderAA,emisOffset` desactiva cada optimización para comparar. `npx tsc --noEmit` y `npm run build` limpios.

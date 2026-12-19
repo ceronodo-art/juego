@@ -2,7 +2,6 @@ import * as THREE from "three";
 import { mulberry32 } from "./rng";
 import { shared, MAP_HALF, PITCH, BLOCKS } from "./materials";
 import { ATMOS } from "./atmosphere";
-import { OPT } from "./opt";
 
 /**
  * Anillo LEJANO ("engaño visual"): todo se anima en GPU a partir de buffers estáticos.
@@ -77,87 +76,6 @@ export function makeTraffic(maxCars = 1400): THREE.Points {
   pts.frustumCulled = false;
   pts.renderOrder = 4;
   return pts;
-}
-
-// ---------------------------------------------------------------- skyline falso
-export function makeSkyline(count = 380): THREE.InstancedMesh {
-  const rng = mulberry32(8080);
-  const geo = new THREE.BoxGeometry(1, 1, 1);
-  geo.translate(0, 0.5, 0);
-  const seed = new Float32Array(count);
-  const mat = new THREE.ShaderMaterial({
-    uniforms: { uTime: shared.uTime, uNight: shared.uNight, uFogDen: ATMOS.uFogDen, uFogCol: ATMOS.uFogCol, uSunDir: ATMOS.uFogSunDir, uSunCol: ATMOS.uFogSunCol, uSkyTint: shared.uSkyTint, uFogH: ATMOS.uFogH },
-    defines: OPT.skylineFix ? { SKYFIX: 1 } : {},
-    vertexShader: /* glsl */ `
-      attribute float aSeed;
-      varying vec3 vW; varying vec3 vN; varying vec3 vSz; varying float vSeed; varying float vH;
-      void main(){
-        vec4 w = modelMatrix * instanceMatrix * vec4(position, 1.0);
-        vW = w.xyz; vN = normalize(mat3(instanceMatrix) * normal);
-        vSz = vec3(length(instanceMatrix[0].xyz), length(instanceMatrix[1].xyz), length(instanceMatrix[2].xyz));
-        vSeed = aSeed; vH = position.y;
-        gl_Position = projectionMatrix * viewMatrix * w;
-      }`,
-    fragmentShader: /* glsl */ `
-      uniform float uNight, uTime, uFogDen; uniform vec3 uFogCol, uSunDir, uSunCol, uSkyTint; uniform vec4 uFogH;
-      varying vec3 vW; varying vec3 vN; varying vec3 vSz; varying float vSeed; varying float vH;
-      float h21(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
-      void main(){
-        vec3 N = normalize(vN);
-        vec2 uv = abs(N.x) > 0.5 ? vec2(vW.z, vW.y) : vec2(vW.x, vW.y);
-        vec3 base = vec3(0.09, 0.1, 0.12) * (0.75 + 0.5*h21(vec2(vSeed, 3.1)));
-        float lit = 0.35 + 0.65*max(dot(N, normalize(uSunDir)), 0.0);
-        vec3 col = base * lit * (0.5 + uSkyTint) ;
-        vec2 cell = vec2(5.0, 4.2);
-        vec2 id = floor(uv / cell); vec2 f = fract(uv / cell);
-        float win = step(0.2, f.x) * step(f.x, 0.8) * step(0.25, f.y) * step(f.y, 0.75) * step(0.0, N.y + 0.5) * step(abs(N.y), 0.5) * step(25.0, vW.y);
-        float on = step(h21(id + vSeed*17.0), 0.10 + 0.32*uNight);
-        vec3 wc = mix(vec3(1.0, 0.7, 0.4), vec3(0.6, 0.85, 1.0), step(0.85, h21(id*2.1 + vSeed)));
-        float lum = (0.25 + 2.2*uNight) * (0.6 + 0.4*sin(uTime*0.5 + h21(id)*50.));
-        #ifdef SKYFIX
-          // Las ventanas (5 m) a 2-4 km miden <1 px: cada celda encendida era un punto blanco parpadeante. Se sustituyen por su media
-          // cuando la celda ya no es resoluble (huella de píxel > ~1/3 de celda); el brillo medio de la fachada se conserva.
-          vec2 fw = fwidth(uv) / cell;
-          float res = 1.0 - smoothstep(0.2, 0.6, max(fw.x, fw.y));
-          float vis = step(0.0, N.y + 0.5) * step(abs(N.y), 0.5) * step(25.0, vW.y);
-          float onMean = 0.10 + 0.32*uNight;
-          vec3 wcMean = mix(vec3(1.0, 0.7, 0.4), vec3(0.6, 0.85, 1.0), 0.15);
-          col += res * win * on * wc * lum + (1.0 - res) * vis * 0.3 * onMean * wcMean * (0.25 + 2.2*uNight) * 0.8;
-        #else
-          col += win * on * wc * lum;
-        #endif
-        col += vec3(1.0, 0.1, 0.05) * smoothstep(0.985, 1.0, vH) * step(0.6, vSeed) * 2.0 * step(0.9, abs(N.y)); // baliza
-        float d = length(vW - cameraPosition);
-        float tau = pow(d * uFogDen * 0.3, 2.0);
-        #ifdef SKYFIX
-          // Bruma de altura (la misma integral analítica que el resto de materiales): la base de cada torre se funde con el suelo
-          // (que a esa distancia ya es solo niebla) y deja de verse "flotando"; las cimas siguen oscuras sobre la bruma.
-          vec3 rdv = (vW - cameraPosition) / max(d, 1e-3);
-          float kH = uFogH.x;
-          float yy = rdv.y * kH * d;
-          float integ = abs(yy) < 1e-3 ? d : (1.0 - exp(clamp(-yy, -30.0, 30.0))) / (kH * rdv.y);
-          tau += uFogH.y * exp(-kH * max(cameraPosition.y, 0.0)) * integ;
-        #endif
-        float fogF = 1.0 - exp(-tau);
-        col = mix(col, uFogCol + uSunCol * 0.0, clamp(fogF, 0., 1.));
-        gl_FragColor = vec4(col, 1.0);
-      }`,
-  });
-  const mesh = new THREE.InstancedMesh(geo, mat, count);
-  const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), e = new THREE.Euler();
-  for (let i = 0; i < count; i++) {
-    const a = rng() * Math.PI * 2, r = 1750 + Math.pow(rng(), 0.7) * 2600;
-    const h = 70 + Math.pow(rng(), 2.2) * 360;
-    const w = 28 + rng() * 70, dpt = 28 + rng() * 70;
-    e.set(0, rng() * Math.PI, 0); q.setFromEuler(e);
-    p.set(Math.cos(a) * r, 0, Math.sin(a) * r); s.set(w, h, dpt);
-    m4.compose(p, q, s); mesh.setMatrixAt(i, m4);
-    seed[i] = rng();
-  }
-  geo.setAttribute("aSeed", new THREE.InstancedBufferAttribute(seed, 1));
-  mesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
-  mesh.frustumCulled = false;
-  return mesh;
 }
 
 // ---------------------------------------------------------------- resplandor de farolas (solo de noche)

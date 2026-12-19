@@ -78,3 +78,56 @@ export function withAtmos<T extends THREE.Material>(m: T): T {
   m.customProgramCacheKey = () => "atmos-std";
   return m;
 }
+
+/**
+ * Sombras en DOS cascadas con el mismo sol (ambas cacheadas):
+ *   luz 0 = cascada cercana (nítida, alrededor del jugador) · luz 1 = cascada lejana (ancha, solo aporta sombra; su color es negro).
+ * El shader mezcla suavemente de la cercana a la lejana en el borde de la primera y desvanece la lejana al llegar al suyo,
+ * así que NUNCA hay un corte seco de sombras al moverse. La luz 1 no se evalúa como luz (se salta RE_Direct): solo cuesta el muestreo.
+ * Con una sola luz con sombra (calidad «Básico» sin sombras / sombras apagadas) el código de three queda intacto.
+ */
+function patchDirectional(chunk: string): string {
+  const a = chunk.indexOf("DirectionalLight directionalLight;");
+  const b = chunk.indexOf("#pragma unroll_loop_end", a);
+  if (a < 0 || b < 0) return chunk;
+  let blk = chunk.slice(a, b);
+  const re = /directLight\.color \*= \( directLight\.visible && receiveShadow \) \? getShadow\( directionalShadowMap\[ i \][^;]*;/;
+  if (!re.test(blk)) return chunk;
+  blk = blk.replace(re, (orig) => `
+		#if NUM_DIR_LIGHT_SHADOWS > 1
+		#if UNROLLED_LOOP_INDEX == 0
+		directLight.color *= ( directLight.visible && receiveShadow ) ? cascadeShadow() : 1.0;
+		#endif
+		#else
+		${orig}
+		#endif`);
+  blk = blk.replace(/RE_Direct\( directLight[^;]*;/, (orig) => `
+		#if NUM_DIR_LIGHT_SHADOWS > 1 && UNROLLED_LOOP_INDEX > 0
+		// luz 1 = cascada lejana de sombra: no aporta luz
+		#else
+		${orig}
+		#endif`);
+  return chunk.slice(0, a) + blk + chunk.slice(b);
+}
+THREE.ShaderChunk.lights_fragment_begin = patchDirectional(THREE.ShaderChunk.lights_fragment_begin);
+
+THREE.ShaderChunk.shadowmap_pars_fragment += /* glsl */ `
+#if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 1
+float cascadeShadow() {
+  vec2 q0 = vDirectionalShadowCoord[ 0 ].xy / vDirectionalShadowCoord[ 0 ].w;
+  float e0 = max( abs( q0.x - 0.5 ), abs( q0.y - 0.5 ) ) * 2.0;
+  float s = 1.0;
+  if ( e0 < 1.0 ) s = getShadow( directionalShadowMap[ 0 ], directionalLightShadows[ 0 ].shadowMapSize, directionalLightShadows[ 0 ].shadowIntensity, directionalLightShadows[ 0 ].shadowBias, directionalLightShadows[ 0 ].shadowRadius, vDirectionalShadowCoord[ 0 ] );
+  float w = smoothstep( 0.80, 0.97, e0 );
+  if ( w > 0.0 ) {
+    vec2 q1 = vDirectionalShadowCoord[ 1 ].xy / vDirectionalShadowCoord[ 1 ].w;
+    float e1 = max( abs( q1.x - 0.5 ), abs( q1.y - 0.5 ) ) * 2.0;
+    float s1 = 1.0;
+    if ( e1 < 1.0 ) s1 = getShadow( directionalShadowMap[ 1 ], directionalLightShadows[ 1 ].shadowMapSize, directionalLightShadows[ 1 ].shadowIntensity, directionalLightShadows[ 1 ].shadowBias, directionalLightShadows[ 1 ].shadowRadius, vDirectionalShadowCoord[ 1 ] );
+    s1 = mix( s1, 1.0, smoothstep( 0.86, 0.99, e1 ) );
+    s = mix( s, s1, w );
+  }
+  return s;
+}
+#endif
+`;

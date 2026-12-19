@@ -2,13 +2,13 @@ import * as THREE from "three";
 import { mulberry32, hash2, vnoise, clamp } from "./rng";
 import { MAP_HALF, PITCH, BLOCKS, makeConcrete, makeFoliage, makeBeamMaterial, makeEmissive } from "./materials";
 import { withAtmos } from "./atmosphere";
-import { makeTraffic, makeSkyline, makeLampGlow } from "./cityfx";
-import { OPT, DEBUG } from "./opt";
-import { pruneSolids, emptyReport, type PruneReport } from "./prune";
+import { makeTraffic, makeLampGlow } from "./cityfx";
+import { OPT } from "./opt";
+import { maskFaces, type FaceReport } from "./faces";
 
 type RGB = [number, number, number];
 interface Inst { x: number; y: number; z: number; sx: number; sy: number; sz: number; r: number; g: number; b: number; st: number }
-interface BoxOpts { c?: RGB; st?: number; col?: boolean; em?: boolean; far?: boolean; det?: boolean }
+interface BoxOpts { c?: RGB; st?: number; col?: boolean; em?: boolean; det?: boolean }
 interface Rect { x0: number; x1: number; z0: number; z1: number; cx: number; cz: number; w: number; d: number }
 type Rng = () => number;
 
@@ -19,9 +19,10 @@ const CS = 24; // celda del hash de colisión
 const C_ORG = -1400;
 const C_N = Math.ceil(2800 / CS) + 1;
 const LH = 2.4; // altura de "nivel" (se puede subir con salto + trepa)
-const FAR_SECTORS = 8; // sectores angulares de los gigantes lejanos (solo con OPT.farCheap)
-/** Transmitancia de niebla bajo la cual un chunk ya no aporta píxeles: exp(-(k)²) = 0.5 % ⇒ k = √ln(200) ≈ 2.30 (el 1 % sería 2.146). */
-const FOG_CUT_K = Math.sqrt(Math.log(200));
+/** Transmitancia de niebla bajo la cual un chunk ya no aporta píxeles: exp(-(k)²) = 0.1 % ⇒ k = √ln(1000) ≈ 2.63 (margen extra para luces HDR). */
+const FOG_CUT_K = Math.sqrt(Math.log(1000));
+/** Muro perimetral: cara interior en ±WALL_IN, exterior en ±WALL_OUT. Fuera de él no existe NADA. */
+const WALL_IN = MAP_HALF + 6, WALL_T = 30, WALL_H = 95;
 
 const hwOf = (i: number) => (i % 4 === 0 ? 17 : 9);
 const lineC = (i: number) => (i - BLOCKS / 2) * PITCH;
@@ -50,10 +51,7 @@ class Builder {
   lines = new Map<number, number[]>();
   lamps: number[] = [];
   cb: number[] = [];
-  static key(x: number, z: number, far?: boolean) {
-    // gigantes lejanos: con farCheap se reparten en sectores angulares (cada uno con su esfera → frustum culling real);
-    // sin el flag, un único mesh con clave -1 como antes. Solo afecta al render: los "far" nunca tienen colisión.
-    if (far) return OPT.farCheap ? -1 - (Math.floor(((Math.atan2(z, x) + Math.PI) / (Math.PI * 2)) * FAR_SECTORS) % FAR_SECTORS) : -1;
+  static key(x: number, z: number) {
     const ix = clamp(Math.floor((x - CH_ORG) / CH), 0, NCH - 1);
     const iz = clamp(Math.floor((z - CH_ORG) / CH), 0, NCH - 1);
     return iz * NCH + ix;
@@ -68,9 +66,9 @@ class Builder {
     if (sx <= 0.001 || sy <= 0.001 || sz <= 0.001) return;
     const c = o.c ?? [1, 1, 1];
     const i: Inst = { x: (x0 + x1) / 2, y: (y0 + y1) / 2, z: (z0 + z1) / 2, sx, sy, sz, r: c[0], g: c[1], b: c[2], st: o.st ?? 0 };
-    const key = Builder.key(i.x, i.z, o.far);
+    const key = Builder.key(i.x, i.z);
     this.push(o.em ? this.emis : o.det ? this.det : this.solid, key, i);
-    if (o.col !== false && !o.em && !o.far && !o.det) this.cb.push(x0, y0, z0, x1, y1, z1);
+    if (o.col !== false && !o.em && !o.det) this.cb.push(x0, y0, z0, x1, y1, z1);
   }
   // caja por centro/tamaño
   cbx(cx: number, cz: number, w: number, d: number, y0: number, y1: number, o: BoxOpts = {}) {
@@ -194,14 +192,10 @@ function roofDetails(b: Builder, x0: number, z0: number, x1: number, z1: number,
   }
 }
 
-const GS = 6; // celda del mapa de alturas para oclusión
-const GO = -MAP_HALF - 120;
 export interface Chunk {
-  cx: number; cz: number; far: boolean; sphere: THREE.Sphere;
-  solid: THREE.InstancedMesh | null; emis: THREE.InstancedMesh | null; foli: THREE.InstancedMesh | null; det: THREE.InstancedMesh | null; lines: THREE.LineSegments | null;
-  lod: number; occN: number; lastF: number; tall: boolean; gx0: number; gz0: number; gx1: number; gz1: number; shown: boolean;
-  farMin: number;            // (solo far) distancia radial mínima al origen de sus gigantes
-  nS: number; nE: number; nF: number; // instancias sólidas / emisivas / follaje (para estadísticas de lo dibujado)
+  cx: number; cz: number;
+  solid: THREE.Mesh | null; emis: THREE.InstancedMesh | null; foli: THREE.InstancedMesh | null; det: THREE.InstancedMesh | null; lines: THREE.LineSegments | null;
+  lod: number; nS: number; nE: number; nF: number; // caras sólidas / emisivas / follaje (estadísticas de lo dibujado)
 }
 
 export class World {
@@ -237,14 +231,12 @@ export class World {
     fogCutDist: 0,                         // distancia de corte por niebla (m)
   };
   /** Informe de la poda de render y tiempos de generación (para tablas A/B y modo debug). */
-  prune: PruneReport = emptyReport();
-  prunedBoxes: number[] = [];
+  faces: FaceReport | null = null;
+  groundQuads = 0;
   buildMs = { gen: 0, prune: 0, meshes: 0, collision: 0, total: 0 };
-  genCounts = { solid: 0, emis: 0, foli: 0, det: 0, far: 0, colliders: 0, solidNoCol: 0 };
-  /** Solo para tests/debug: conserva el Builder (listas de render previas a la poda). */
-  static keepBuilder = false;
-  src: Builder | null = null;
-  fx!: { traffic: THREE.Points; skyline: THREE.InstancedMesh; glow: THREE.InstancedMesh | null };
+
+  genCounts = { solid: 0, emis: 0, foli: 0, det: 0, colliders: 0 };
+  fx!: { traffic: THREE.Points; glow: THREE.InstancedMesh | null };
   private sliceT = 0;
   private async slice(report?: (f: number, label: string) => void, f = 0, label = "") {
     if (performance.now() - this.sliceT > 9) {
@@ -272,7 +264,7 @@ export class World {
     this.genRoads(b, mulberry32(777));
     await this.slice(report, 0.6, "Calzadas");
     this.genViaducts(b, mulberry32(4242));
-    this.genBoundary(b, mulberry32(99));
+    this.genBoundary(b);
     await this.slice(report, 0.64, "Rótulos");
     this.genSigns(mulberry32(31337));
     await this.slice(report, 0.68, "Detalle urbano");
@@ -282,24 +274,17 @@ export class World {
     const tGen = performance.now();
     this.buildMs.gen = tGen - tBuild0;
     await this.slice(report, 0.8, "Mallas instanciadas");
-    // Se cuenta lo generado ANTES de cualquier poda (misma semilla ⇒ mismas cifras con y sin flags)
     const cnt = (m: Map<number, Inst[]>) => { let n = 0; m.forEach((l) => (n += l.length)); return n; };
-    this.genCounts = { solid: cnt(b.solid), emis: cnt(b.emis), foli: cnt(b.foli), det: cnt(b.det), far: 0, colliders: b.cb.length / 6, solidNoCol: 0 };
-    b.solid.forEach((l, k) => { if (k < 0) this.genCounts.far += l.length; });
-    this.genCounts.solidNoCol = this.genCounts.solid - this.genCounts.far - this.genCounts.colliders;
-    if (World.keepBuilder) this.src = b;
+    this.genCounts = { solid: cnt(b.solid), emis: cnt(b.emis), foli: cnt(b.foli), det: cnt(b.det), colliders: b.cb.length / 6 };
     this.createMeshes(b);
     this.buildMs.meshes = performance.now() - tGen - this.buildMs.prune;
     await this.slice(report, 0.88, "Colisión");
     const tCol = performance.now();
     this.buildCollision(b.cb);
-    this.buildOcclusion(b.cb);
     this.buildMs.collision = performance.now() - tCol;
-    await this.slice(report, 0.94, "Ciudad lejana");
+    await this.slice(report, 0.94, "Balizas");
     this.makeBeaconMeshes();
-    this.makeFarProps();
-    this.group.add(makeSkyline());
-    this.fx = { traffic: makeTraffic(), skyline: this.group.children[this.group.children.length - 1] as THREE.InstancedMesh, glow: null };
+    this.fx = { traffic: makeTraffic(), glow: null };
     this.group.add(this.fx.traffic);
     if (b.lamps.length) { this.fx.glow = makeLampGlow(new Float32Array(b.lamps)); this.group.add(this.fx.glow); }
     this.stats.boxes = this.nBoxes;
@@ -780,8 +765,8 @@ export class World {
   }
 
   // ----------------------------------------------------------------- muro perimetral + telón de fondo lejano
-  private genBoundary(b: Builder, rng: Rng) {
-    const E = MAP_HALF + 6, T = 30, H = 95;
+  private genBoundary(b: Builder) {
+    const E = WALL_IN, T = WALL_T, H = WALL_H;
     const c: RGB = [0.55, 0.55, 0.57];
     const seg = 96;
     for (let t = -E - T; t < E + T; t += seg) {
@@ -795,18 +780,6 @@ export class World {
       b.box(t, H - 6, -E, t1, H - 5, -E + 0.1, { em: true, c: [3.2, 0.25, 0.12] });
       b.box(E - 0.1, H - 6, t, E, H - 5, t1, { em: true, c: [3.2, 0.25, 0.12] });
       b.box(-E, H - 6, t, -E + 0.1, H - 5, t1, { em: true, c: [3.2, 0.25, 0.12] });
-    }
-    // gigantes lejanos
-    for (let i = 0; i < 46; i++) {
-      const ang = rng() * Math.PI * 2;
-      const r = rr(rng, 1450, 2700);
-      const w = rr(rng, 50, 190), d = rr(rng, 40, 150), h = rr(rng, 160, 560);
-      const x = Math.cos(ang) * r, z = Math.sin(ang) * r;
-      const cc: RGB = tn(pick(PAL, rng), rng, 0.08);
-      b.cbx(x, z, w, d, 0, h, { c: cc, st: pick([1, 2, 3], rng), far: true });
-      if (rng() < 0.6) b.cbx(x, z, w * 1.4, d * 1.4, h * 0.6, h * 0.6 + 14, { c: cc, st: 0, far: true });
-      b.cbx(x, z, 1.2, 1.2, h, h + 30, { c: [0.3, 0.3, 0.32], far: true });
-      b.cbx(x, z, 3, 3, h + 30, h + 33, { em: true, c: [6, 0.3, 0.15], far: true });
     }
   }
 
@@ -976,29 +949,160 @@ export class World {
   }
 
   // ----------------------------------------------------------------- meshes
-  private matC0!: THREE.MeshStandardMaterial;
+  private matC0!: THREE.MeshStandardMaterial; // instanciados (detalle cercano)
   private matC1!: THREE.MeshStandardMaterial;
-  private warm: THREE.InstancedMesh | null = null;
+  private matS0!: THREE.MeshStandardMaterial; // mallas de chunk con solo las caras visibles
+  private matS1!: THREE.MeshStandardMaterial;
+  private warm: THREE.Mesh[] = [];
+  ground!: THREE.Mesh;
+
+  /** Malla de un chunk con SOLO las caras visibles (máscara de maskFaces): 4 vértices por cara, atributos por vértice. */
+  private solidGeometry(list: Inst[], mask: Uint8Array): { geo: THREE.BufferGeometry; faces: number } {
+    let nf = 0;
+    for (let i = 0; i < list.length; i++) for (let f = 0; f < 6; f++) if (!((mask[i] >> f) & 1)) nf++;
+    const nv = nf * 4;
+    const pos = new Float32Array(nv * 3), nor = new Int8Array(nv * 3), loc = new Int8Array(nv * 4), siz = new Float32Array(nv * 3), col = new Float32Array(nv * 3);
+    const idx = nv > 65535 ? new Uint32Array(nf * 6) : new Uint16Array(nf * 6);
+    const FA = [1, 0, 0, 2, 2, 1], FS = [1, 1, -1, 1, -1, -1];
+    const CU = [0, 1, 1, 0], CV = [0, 0, 1, 1];
+    const c = [0, 0, 0], sz = [0, 0, 0], mn = [0, 0, 0], mx = [0, 0, 0], p = [0, 0, 0];
+    let v = 0, q = 0;
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i];
+      c[0] = o.x; c[1] = o.y; c[2] = o.z; sz[0] = o.sx; sz[1] = o.sy; sz[2] = o.sz;
+      for (let k = 0; k < 3; k++) { mn[k] = c[k] - sz[k] / 2; mx[k] = c[k] + sz[k] / 2; }
+      for (let f = 0; f < 6; f++) {
+        if ((mask[i] >> f) & 1) continue;
+        const a = FA[f], sg = FS[f], u = (a + 1) % 3, w = (a + 2) % 3;
+        for (let k = 0; k < 4; k++) {
+          const kk = sg > 0 ? k : (4 - k) % 4; // orden inverso para caras negativas: sigue siendo antihorario visto desde fuera
+          p[a] = sg > 0 ? mx[a] : mn[a];
+          p[u] = CU[kk] ? mx[u] : mn[u];
+          p[w] = CV[kk] ? mx[w] : mn[w];
+          const o3 = v * 3, o4 = v * 4;
+          pos[o3] = p[0]; pos[o3 + 1] = p[1]; pos[o3 + 2] = p[2];
+          nor[o3 + a] = sg * 127;
+          loc[o4] = Math.round(((p[0] - c[0]) / sz[0]) * 254); loc[o4 + 1] = Math.round(((p[1] - c[1]) / sz[1]) * 254); loc[o4 + 2] = Math.round(((p[2] - c[2]) / sz[2]) * 254);
+          loc[o4 + 3] = o.st;
+          siz[o3] = o.sx; siz[o3 + 1] = o.sy; siz[o3 + 2] = o.sz;
+          col[o3] = o.r; col[o3 + 1] = o.g; col[o3 + 2] = o.b;
+          v++;
+        }
+        const b0 = v - 4;
+        idx[q++] = b0; idx[q++] = b0 + 1; idx[q++] = b0 + 2; idx[q++] = b0; idx[q++] = b0 + 2; idx[q++] = b0 + 3;
+      }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    g.setAttribute("normal", new THREE.BufferAttribute(nor, 3, true));
+    g.setAttribute("aLoc", new THREE.BufferAttribute(loc, 4, true));
+    g.setAttribute("aSize", new THREE.BufferAttribute(siz, 3));
+    g.setAttribute("color", new THREE.BufferAttribute(col, 3));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.computeBoundingSphere();
+    return { geo: g, faces: nf };
+  }
+
+  /**
+   * Suelo recortado: la unión de las huellas de todo lo que descansa sobre y = 0 se RESTA del plano. No existe geometría de suelo bajo
+   * edificios ni estructuras (barrido por franjas en X + fusión de franjas contiguas; cada trozo se agranda 2 cm para no dejar grietas).
+   * Fuera del muro no hay suelo.
+   */
+  private buildGround(solid: Map<number, Inst[]>, mat: THREE.Material) {
+    const E = WALL_IN;
+    const R: number[] = [];
+    solid.forEach((l) => {
+      for (const o of l) {
+        if (o.y - o.sy / 2 > 0.01) continue;
+        const x0 = Math.max(-E, o.x - o.sx / 2), x1 = Math.min(E, o.x + o.sx / 2), z0 = Math.max(-E, o.z - o.sz / 2), z1 = Math.min(E, o.z + o.sz / 2);
+        if (x1 - x0 > 1e-3 && z1 - z0 > 1e-3) R.push(x0, x1, z0, z1);
+      }
+    });
+    const quads: number[] = []; // x0,x1,z0,z1
+    // El plano se divide en losetas de 48 m: el barrido por franjas se hace SOLO dentro de cada loseta (un barrido global generaba ~700 000
+    // trozos); las losetas sin nada encima se funden en una tira por fila.
+    const TS = 48, NT = Math.ceil((2 * E) / TS);
+    const tiles: number[][] = new Array(NT * NT);
+    for (let i = 0; i < R.length; i += 4) {
+      const a0 = Math.max(0, Math.floor((R[i] + E) / TS)), a1 = Math.min(NT - 1, Math.floor((R[i + 1] + E) / TS));
+      const b0 = Math.max(0, Math.floor((R[i + 2] + E) / TS)), b1 = Math.min(NT - 1, Math.floor((R[i + 3] + E) / TS));
+      for (let tz = b0; tz <= b1; tz++) for (let tx = a0; tx <= a1; tx++) {
+        const k = tz * NT + tx, t0x = -E + tx * TS, t0z = -E + tz * TS;
+        const x0 = Math.max(R[i], t0x), x1 = Math.min(R[i + 1], t0x + TS), z0 = Math.max(R[i + 2], t0z), z1 = Math.min(R[i + 3], t0z + TS);
+        if (x1 - x0 < 1e-6 || z1 - z0 < 1e-6) continue;
+        (tiles[k] ??= []).push(x0, x1, z0, z1);
+      }
+    }
+    const sweep = (L: number[], tx0: number, tx1: number, tz0: number, tz1: number) => {
+      const n = L.length / 4;
+      const order = Array.from({ length: n }, (_, q) => q).sort((a, b) => L[a * 4] - L[b * 4]);
+      const xsSet = new Set<number>([tx0, tx1]);
+      for (let q = 0; q < n; q++) { xsSet.add(L[q * 4]); xsSet.add(L[q * 4 + 1]); }
+      const xs = [...xsSet].sort((a, b) => a - b);
+      let active: number[] = [], next = 0, sig: number[] = [], sigX0 = xs[0];
+      const flush = (xEnd: number) => { for (let k = 0; k < sig.length; k += 2) if (sig[k + 1] - sig[k] > 1e-4 && xEnd - sigX0 > 1e-4) quads.push(sigX0, xEnd, sig[k], sig[k + 1]); };
+      for (let k = 0; k < xs.length - 1; k++) {
+        const xa = xs[k], xb = xs[k + 1];
+        if (xb - xa < 1e-6) continue;
+        while (next < n && L[order[next] * 4] <= xa + 1e-9) active.push(order[next++]);
+        active = active.filter((q) => L[q * 4 + 1] > xa + 1e-9);
+        const iv = active.map((q) => [L[q * 4 + 2], L[q * 4 + 3]]).sort((a, b) => a[0] - b[0]);
+        const free: number[] = [];
+        let cur = tz0;
+        for (const [z0, z1] of iv) { if (z0 > cur + 1e-6) free.push(cur, z0); if (z1 > cur) cur = z1; }
+        if (cur < tz1 - 1e-6) free.push(cur, tz1);
+        let same = free.length === sig.length;
+        if (same) for (let q = 0; q < free.length; q++) if (free[q] !== sig[q]) { same = false; break; }
+        if (!same) { flush(xa); sig = free; sigX0 = xa; }
+      }
+      flush(xs[xs.length - 1]);
+    };
+    for (let tz = 0; tz < NT; tz++) {
+      const z0 = -E + tz * TS, z1 = Math.min(E, z0 + TS);
+      let run = -1;
+      for (let tx = 0; tx <= NT; tx++) {
+        const empty = tx < NT && !tiles[tz * NT + tx];
+        if (empty && run < 0) run = tx;
+        if (!empty && run >= 0) { quads.push(-E + run * TS, Math.min(E, -E + tx * TS), z0, z1); run = -1; }
+        if (tx < NT && !empty) sweep(tiles[tz * NT + tx], -E + tx * TS, Math.min(E, -E + (tx + 1) * TS), z0, z1);
+      }
+    }
+    const nq = quads.length / 4, G = 0.02;
+    const pos = new Float32Array(nq * 12), nor = new Int8Array(nq * 12), idx = new Uint32Array(nq * 6);
+    for (let i = 0; i < nq; i++) {
+      const x0 = quads[i * 4] - G, x1 = quads[i * 4 + 1] + G, z0 = quads[i * 4 + 2] - G, z1 = quads[i * 4 + 3] + G;
+      const o = i * 12;
+      pos.set([x0, 0, z0, x0, 0, z1, x1, 0, z1, x1, 0, z0], o);
+      for (let k = 0; k < 4; k++) nor[o + k * 3 + 1] = 127;
+      idx.set([i * 4, i * 4 + 1, i * 4 + 2, i * 4, i * 4 + 2, i * 4 + 3], i * 6);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+    g.setAttribute("normal", new THREE.BufferAttribute(nor, 3, true));
+    g.setIndex(new THREE.BufferAttribute(idx, 1));
+    g.computeBoundingSphere();
+    this.ground = new THREE.Mesh(g, mat);
+    this.ground.matrixAutoUpdate = false;
+    this.ground.receiveShadow = true;
+    this.ground.renderOrder = 10; // después de toda la ciudad (early-Z), antes del cielo
+    this.groundQuads = nq;
+    this.group.add(this.ground);
+  }
+
   private createMeshes(b: Builder) {
     const boxGeo = new THREE.BoxGeometry(1, 1, 1);
     const icoGeo = new THREE.IcosahedronGeometry(1, 0);
     this.matC0 = makeConcrete(this.low, false, 0);
     this.matC1 = makeConcrete(this.low, false, 1);
+    this.matS0 = makeConcrete(this.low, false, 0, true);
+    this.matS1 = makeConcrete(this.low, false, 1, true);
     const matE = makeEmissive();
     const matF = makeFoliage();
-    // gigantes lejanos: material barato (lod 2: sin ruido/bump/rejilla fina); con el flag apagado usan el material completo como antes
-    const matFar = OPT.farCheap ? makeConcrete(this.low, false, 2) : this.matC0;
     const lineMat = withAtmos(new THREE.LineBasicMaterial({ color: 0x0c0d0f }));
-    // poda de la lista de render (la colisión ya está en b.cb y NO se toca)
-    let solidMap = b.solid;
-    if (OPT.prune) {
-      const r = pruneSolids(b.solid, this.prunedBoxes, { coplanar: DEBUG || World.keepBuilder });
-      solidMap = r.map; this.prune = r.report; this.buildMs.prune = r.report.ms;
-    } else {
-      this.prune = emptyReport();
-      b.solid.forEach((l) => (this.prune.total += l.length));
-      this.prune.kept = this.prune.total;
-    }
+    // caras visibles por caja (la colisión NO se toca)
+    const fm = maskFaces(b.solid);
+    this.faces = fm.report; this.buildMs.prune = fm.report.ms;
+    this.buildGround(b.solid, makeConcrete(this.low, true));
     const make = (geo: THREE.BufferGeometry, mat: THREE.Material, list: Inst[], shadow: boolean) => {
       const n = list.length;
       const g = geo.clone();
@@ -1026,29 +1130,21 @@ export class World {
       this.stats.instances += n;
       return mesh;
     };
-    const maxY = (l: Inst[] | undefined) => { let m = 0; if (l) for (const o of l) m = Math.max(m, o.y + o.sy / 2); return m; };
-    const keys = new Set<number>([...solidMap.keys(), ...b.emis.keys(), ...b.foli.keys(), ...b.det.keys(), ...b.lines.keys()]);
+    const keys = new Set<number>([...fm.map.keys(), ...b.emis.keys(), ...b.foli.keys(), ...b.det.keys(), ...b.lines.keys()]);
     keys.forEach((key) => {
-      const s = solidMap.get(key), e = b.emis.get(key), f = b.foli.get(key), d = b.det.get(key), ln = b.lines.get(key);
-      const far = key < 0;
+      const sm = fm.map.get(key), e = b.emis.get(key), f = b.foli.get(key), d = b.det.get(key), ln = b.lines.get(key);
       const ix = key % NCH, iz = Math.floor(key / NCH);
-      const cx = far ? 0 : CH_ORG + (ix + 0.5) * CH, cz = far ? 0 : CH_ORG + (iz + 0.5) * CH;
-      const my = Math.max(maxY(s), maxY(e), maxY(f), maxY(d), 12);
-      let farMin = Infinity;
-      if (far) for (const l of [s, e]) if (l) for (const o of l) farMin = Math.min(farMin, Math.hypot(o.x, o.z) - Math.hypot(o.sx, o.sz) / 2);
-      const ch: Chunk = {
-        cx, cz, far, sphere: new THREE.Sphere(new THREE.Vector3(cx, my / 2, cz), Math.hypot(CH * 0.71, my / 2)),
-        solid: null, emis: null, foli: null, det: null, lines: null, lod: far && OPT.farCheap ? 2 : 0, occN: 0, lastF: -9, tall: false, gx0: 0, gz0: 0, gx1: 0, gz1: 0, shown: true,
-        farMin, nS: 0, nE: 0, nF: 0,
-      };
-      // orden de dibujo: city cercana (0) → gigantes lejanos (1) → suelo (2) → cielo (3). Los gigantes quedan tapados por la ciudad
-      // y lo que no tapa lo cubren después suelo y cielo (early-Z).
-      const ro = far && OPT.order ? 1 : 0;
-      if (s && s.length) {
-        ch.solid = make(boxGeo, far ? matFar : this.matC0, s, !(far && OPT.shadowTrim)); ch.solid.renderOrder = ro; ch.nS = s.length; this.group.add(ch.solid);
-        if (far && OPT.farCheap) ch.solid.receiveShadow = false; // el shadow map (±92 m) nunca llega a >1 km: se evita el muestreo PCF
+      const cx = CH_ORG + (ix + 0.5) * CH, cz = CH_ORG + (iz + 0.5) * CH;
+      const ch: Chunk = { cx, cz, solid: null, emis: null, foli: null, det: null, lines: null, lod: 0, nS: 0, nE: 0, nF: 0 };
+      if (sm && sm.list.length) {
+        const { geo, faces } = this.solidGeometry(sm.list, sm.mask);
+        if (faces > 0) {
+          const m = new THREE.Mesh(geo, this.matS0);
+          m.matrixAutoUpdate = false; m.castShadow = this.shadows; m.receiveShadow = true;
+          ch.solid = m; ch.nS = faces; this.stats.instances += sm.list.length; this.group.add(m);
+        }
       }
-      if (e && e.length) { ch.emis = make(boxGeo, matE, e, false); ch.emis.receiveShadow = false; ch.emis.renderOrder = ro; ch.nE = e.length; this.group.add(ch.emis); }
+      if (e && e.length) { ch.emis = make(boxGeo, matE, e, false); ch.emis.receiveShadow = false; ch.nE = e.length; this.group.add(ch.emis); }
       if (f && f.length) { ch.foli = make(icoGeo, matF, f, true); ch.nF = f.length; this.group.add(ch.foli); }
       if (d && d.length) { ch.det = make(boxGeo, this.matC0, d, false); this.group.add(ch.det); }
       if (ln && ln.length) {
@@ -1064,65 +1160,17 @@ export class World {
     });
     this.stats.chunks = this.chunks.length;
     this.stats.detail = b.det.size ? [...b.det.values()].reduce((a, l) => a + l.length, 0) : 0;
-    // mini-instancia que fuerza la compilación del shader del anillo medio antes del primer frame (evita tirón al cruzar de anillo)
+    // mini-mallas que fuerzan la compilación de los shaders del anillo medio antes del primer frame (evita tirón al cruzar de anillo)
     const wg = boxGeo.clone();
     wg.setAttribute("aStyle", new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
-    this.warm = new THREE.InstancedMesh(wg, this.matC1, 1);
-    this.warm.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array([1, 1, 1]), 3);
-    this.warm.position.set(0, -80, 0); this.warm.scale.setScalar(0.01); this.warm.frustumCulled = false;
-    this.group.add(this.warm);
+    const w1 = new THREE.InstancedMesh(wg, this.matC1, 1);
+    w1.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array([1, 1, 1]), 3);
+    const sg = this.solidGeometry([{ x: 0, y: -80, z: 0, sx: 0.01, sy: 0.01, sz: 0.01, r: 1, g: 1, b: 1, st: 0 }], new Uint8Array([0]));
+    const w2 = new THREE.Mesh(sg.geo, this.matS1);
+    for (const w of [w1, w2]) { w.position.set(0, -80, 0); w.frustumCulled = false; this.group.add(w); this.warm.push(w); }
   }
-  /** Tras compilar los shaders, la instancia de calentamiento deja de dibujarse. */
-  finishWarm() { if (this.warm) { this.warm.visible = false; } }
-
-  // ----------------------------------------------------------------- oclusión: mapa de alturas (CPU, sin lecturas de GPU)
-  private hgt!: Float32Array;
-  private gn = 0;
-  private buildOcclusion(cb: number[]) {
-    const gn = (this.gn = Math.ceil((MAP_HALF * 2 + 240) / GS) + 1);
-    const h = (this.hgt = new Float32Array(gn * gn));
-    for (let i = 0; i < cb.length; i += 6) {
-      const x0 = cb[i], y0 = cb[i + 1], z0 = cb[i + 2], x1 = cb[i + 3], y1 = cb[i + 4], z1 = cb[i + 5];
-      if (y0 > 1.0 || y1 < 4 || x1 - x0 < 2.5 || z1 - z0 < 2.5) continue; // solo masas macizas apoyadas en el suelo
-      const gx0 = Math.max(0, Math.ceil((x0 - GO) / GS - 0.5)), gx1 = Math.min(gn - 1, Math.floor((x1 - GO) / GS - 0.5));
-      const gz0 = Math.max(0, Math.ceil((z0 - GO) / GS - 0.5)), gz1 = Math.min(gn - 1, Math.floor((z1 - GO) / GS - 0.5));
-      for (let gz = gz0; gz <= gz1; gz++) for (let gx = gx0; gx <= gx1; gx++) { const k = gz * gn + gx; if (y1 > h[k]) h[k] = y1; }
-    }
-    for (const ch of this.chunks) {
-      if (ch.far) continue;
-      ch.gx0 = Math.max(0, Math.floor((ch.cx - CH / 2 - GO) / GS)); ch.gx1 = Math.min(gn - 1, Math.floor((ch.cx + CH / 2 - GO) / GS));
-      ch.gz0 = Math.max(0, Math.floor((ch.cz - CH / 2 - GO) / GS)); ch.gz1 = Math.min(gn - 1, Math.floor((ch.cz + CH / 2 - GO) / GS));
-      for (let gz = ch.gz0; gz <= ch.gz1 && !ch.tall; gz++) for (let gx = ch.gx0; gx <= ch.gx1; gx++) if (h[gz * gn + gx] >= 2) { ch.tall = true; break; }
-    }
-  }
-
-  /** ¿Queda el chunk completamente oculto tras la silueta de la ciudad? Conservador: basta un punto visible. */
-  private isOccluded(ch: Chunk, ex: number, ey: number, ez: number): boolean {
-    const hg = this.hgt, gn = this.gn;
-    for (let gz = ch.gz0; gz <= ch.gz1; gz += 2) {
-      for (let gx = ch.gx0; gx <= ch.gx1; gx += 2) {
-        const th = hg[gz * gn + gx];
-        if (th < 2) continue;
-        const tx = GO + (gx + 0.5) * GS, tz = GO + (gz + 0.5) * GS;
-        const dx = tx - ex, dz = tz - ez, len = Math.sqrt(dx * dx + dz * dz);
-        if (len < GS * 3) return false;
-        const steps = Math.min(120, Math.ceil(len / GS));
-        const lim = len - GS * 2.6;
-        let blocked = false;
-        for (let s = 1; s < steps; s++) {
-          const t = s / steps;
-          if (t * len > lim) break;
-          const px = ex + dx * t, pz = ez + dz * t;
-          const ix = Math.floor((px - GO) / GS), iz = Math.floor((pz - GO) / GS);
-          if (ix < 0 || iz < 0 || ix >= gn || iz >= gn) continue;
-          const bh = hg[iz * gn + ix];
-          if (bh > 0 && bh > ey + (th - ey) * t + 1.0) { blocked = true; break; }
-        }
-        if (!blocked) return false;
-      }
-    }
-    return true;
-  }
+  /** Tras compilar los shaders, las mallas de calentamiento dejan de dibujarse. */
+  finishWarm() { for (const w of this.warm) w.visible = false; }
 
   // ----------------------------------------------------------------- colisión
   private buildCollision(cb: number[]) {
@@ -1182,90 +1230,96 @@ export class World {
     }
   }
 
-  private makeFarProps() {
-    const prof: THREE.Vector2[] = [];
-    for (let i = 0; i <= 16; i++) {
-      const t = i / 16;
-      const r = 60 - 24 * Math.sin(Math.min(t * 1.15, 1) * Math.PI * 0.62) + 4 * t * t;
-      prof.push(new THREE.Vector2(r, t * 240));
-    }
-    const geo = new THREE.LatheGeometry(prof, 28);
-    const mat = new THREE.MeshStandardMaterial({ color: 0x8a8a8a, roughness: 0.95, side: THREE.DoubleSide });
-    const lightGeo = new THREE.SphereGeometry(3, 8, 6);
-    const lightMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(6, 0.3, 0.15) });
-    for (const [x, z] of [[-1750, 900], [1700, -1350], [300, 2050], [-1200, -1850]] as [number, number][]) {
-      const m = new THREE.Mesh(geo, mat);
-      m.position.set(x, 0, z);
-      this.group.add(m);
-      const l = new THREE.Mesh(lightGeo, lightMat);
-      l.position.set(x, 244, z + 40);
-      this.group.add(l);
-    }
-  }
-
   // ----------------------------------------------------------------- por frame
-  private frameNo = 0;
   /**
-   * Visibilidad por chunk: distancia → frustum (para disparar la oclusión) → oclusión por mapa de alturas
-   * con histéresis → anillos de detalle (material completo / simplificado / props cercanos / cables).
+   * Visibilidad por chunk, SIN oclusión: un chunk se dibuja si alguna parte suya puede ser visible (rango de niebla + frustum de three
+   * sobre la esfera real de su malla). Antes un mapa de alturas de 6 m lo ocultaba tras otras torres aunque asomaran coronas, antenas,
+   * viaductos o partes de cajas que sobresalen del chunk → desaparecían. En su lugar los chunks se ordenan por ANILLOS de distancia
+   * (renderOrder cerca→lejos) para que el early-Z de la GPU descarte el relleno de lo tapado sin riesgo de errores.
    * Cero asignaciones: solo recorre el array de chunks y escribe flags.
    */
-  update(cam: THREE.Vector3, frustum: THREE.Frustum, cfg: { view: number; mid: number; detail: number; cables: boolean; night: number; fogDen?: number }, shadowFrame: boolean) {
-    const f = ++this.frameNo;
+  update(cam: THREE.Vector3, cfg: { view: number; mid: number; detail: number; cables: boolean; night: number; fogDen?: number }) {
     const oldCull = cfg.view * 1.55 + 130;
-    // Distancia a la que la niebla FogExp2 deja < 0.5 % de transmitancia: T(d) = exp(-(ρ·d)²) ⇒ d = 2.30/ρ. La niebla de altura solo
-    // añade opacidad, así que ignorarla es conservador. Con fogMul 1.0 el corte ya es ≈ el antiguo (no cambia nada); con 1.7 baja ~30 %.
+    // Distancia a la que la niebla FogExp2 deja < 0.1 % de transmitancia: T(d) = exp(-(ρ·d)²) ⇒ d = 2.63/ρ. La niebla de altura solo
+    // añade opacidad, así que ignorarla es conservador.
     const fogDen = cfg.fogDen ?? 0;
     const cutD = OPT.fogCull && fogDen > 0 ? FOG_CUT_K / fogDen : Infinity;
     const cull = Math.min(oldCull, cutD);
-    const fogRef = fogDen > 0 ? FOG_CUT_K / fogDen : Infinity; // referencia fija para contar lo "invisible" aunque fogCull esté apagado
+    const fogRef = fogDen > 0 ? FOG_CUT_K / fogDen : Infinity;
     this.stats.fogCutDist = cutD === Infinity ? fogRef : cutD;
     const chs = this.chunks, n = chs.length;
-    let vis = 0, occ = 0, evals = 0, fogInv = 0, dS = 0, dE = 0, dF = 0;
-    const camR = Math.hypot(cam.x, cam.z);
+    let vis = 0, fogInv = 0, dS = 0, dE = 0, dF = 0;
     for (let i = 0; i < n; i++) {
       const ch = chs[i];
-      if (ch.far) {
-        // gigantes lejanos: antes se dibujaban SIEMPRE. Ahora solo si el más cercano de su sector aún es visible a través de la niebla
-        const dFar = Math.max(0, ch.farMin - camR); // cota inferior de la distancia cámara→gigante (la cámara siempre está dentro del mapa)
-        const showF = !OPT.fogCull || dFar < cutD;
-        if (dFar >= fogRef) fogInv++;
-        if (ch.solid) ch.solid.visible = showF;
-        if (ch.emis) ch.emis.visible = showF;
-        if (showF) { vis++; dS += ch.nS; dE += ch.nE; }
-        continue;
-      }
       const dx = ch.cx - cam.x, dz = ch.cz - cam.z;
-      const nd = Math.max(0, Math.sqrt(dx * dx + dz * dz) - 85);
-      const inRange = nd < cull;
-      const inF = inRange && frustum.intersectsSphere(ch.sphere);
-      if (inF && ch.tall && nd > 100 && evals < 28) {
-        if (ch.lastF !== f - 1) { // acaba de entrar en pantalla → evaluación inmediata, sin histéresis
-          ch.occN = this.isOccluded(ch, cam.x, cam.y, cam.z) ? 3 : 0; evals++;
-        } else if ((i + f) % 8 === 0) {
-          if (this.isOccluded(ch, cam.x, cam.y, cam.z)) { if (ch.occN < 3) ch.occN++; } else ch.occN = 0;
-          evals++;
-        }
-      }
-      if (inF) ch.lastF = f;
-      // si no está en el frustum no se oculta (el shadow pass podría necesitarlo); three ya lo descarta del pase principal
-      const hidden = ch.occN >= 3 && inF && !shadowFrame;
-      const show = inRange && !hidden;
-      if (show) { vis++; dS += ch.nS; dE += ch.nE; if (nd < cfg.view * 1.1) dF += ch.nF; if (nd >= fogRef) fogInv++; } else if (inRange) occ++;
-      if (ch.lod === 0 && nd > cfg.mid + 15) { ch.lod = 1; if (ch.solid) ch.solid.material = this.matC1; if (ch.det) ch.det.material = this.matC1; }
-      else if (ch.lod === 1 && nd < cfg.mid - 15) { ch.lod = 0; if (ch.solid) ch.solid.material = this.matC0; if (ch.det) ch.det.material = this.matC0; }
-      if (ch.solid) ch.solid.visible = show;
-      if (ch.emis) ch.emis.visible = show;
-      if (ch.foli) ch.foli.visible = show && nd < cfg.view * 1.1;
-      if (ch.det) ch.det.visible = show && nd < cfg.detail;
+      const dc = Math.sqrt(dx * dx + dz * dz);
+      const nd = Math.max(0, dc - 85);          // distancia mínima al cuadrado del chunk (LOD / detalle)
+      const ndCull = Math.max(0, dc - 140);     // + holgura de cajas que sobresalen del chunk (muro 96 m, losas, viaductos)
+      const show = ndCull < cull;
+      if (show) { vis++; dS += ch.nS; dE += ch.nE; if (nd < cfg.view * 1.1) dF += ch.nF; if (nd >= fogRef) fogInv++; }
+      if (ch.lod === 0 && nd > cfg.mid + 15) { ch.lod = 1; if (ch.solid) ch.solid.material = this.matS1; if (ch.det) ch.det.material = this.matC1; }
+      else if (ch.lod === 1 && nd < cfg.mid - 15) { ch.lod = 0; if (ch.solid) ch.solid.material = this.matS0; if (ch.det) ch.det.material = this.matC0; }
+      const ro = nd < 60 ? 0 : nd < 130 ? 1 : nd < 220 ? 2 : nd < 350 ? 3 : nd < 550 ? 4 : nd < 850 ? 5 : 6;
+      if (ch.solid) { ch.solid.visible = show; ch.solid.renderOrder = ro; }
+      if (ch.emis) { ch.emis.visible = show; ch.emis.renderOrder = ro; }
+      if (ch.foli) { ch.foli.visible = show && nd < cfg.view * 1.1; ch.foli.renderOrder = ro; }
+      if (ch.det) { ch.det.visible = show && nd < cfg.detail; ch.det.renderOrder = ro; }
       if (ch.lines) ch.lines.visible = show && cfg.cables && nd < 420;
     }
-    this.stats.visible = vis; this.stats.occluded = occ;
+    this.stats.visible = vis; this.stats.occluded = 0;
     this.stats.fogInvisible = fogInv; this.stats.drawnSolid = dS; this.stats.drawnEmis = dE; this.stats.drawnFoli = dF;
     for (const s of this.signs) s.visible = Math.hypot(s.position.x - cam.x, s.position.z - cam.z) < cfg.view * 1.5;
     for (const bc of this.beacons) bc.beam.visible = true;
-    if (this.fx) {
-      if (this.fx.glow) this.fx.glow.visible = cfg.night > 0.04;
+    if (this.fx && this.fx.glow) this.fx.glow.visible = cfg.night > 0.04;
+  }
+
+  // ----------------------------------------------------------------- pase de sombras
+  private svis = new Uint8Array(0);
+  /**
+   * El pase de sombras NO depende de lo que ve la cámara: cualquier chunk con geometría que proyecte sombra (torres a >1 km con el sol
+   * bajo, edificios tras la cámara o ya fuera de la niebla) debe dibujarse en el shadow map. Se activan todos los emisores y three
+   * descarta con el frustum de la LUZ lo que no cae en su ventana. Tras el pase se restauran los flags de la cámara.
+   */
+  beginShadowPass() {
+    const chs = this.chunks;
+    if (this.svis.length < chs.length * 2) this.svis = new Uint8Array(chs.length * 2);
+    for (let i = 0; i < chs.length; i++) {
+      const ch = chs[i];
+      this.svis[i * 2] = ch.solid?.visible ? 1 : 0; this.svis[i * 2 + 1] = ch.foli?.visible ? 1 : 0;
+      if (ch.solid) ch.solid.visible = true;
+      if (ch.foli) ch.foli.visible = true;
+    }
+  }
+  endShadowPass() {
+    const chs = this.chunks;
+    for (let i = 0; i < chs.length; i++) {
+      const ch = chs[i];
+      if (ch.solid) ch.solid.visible = this.svis[i * 2] === 1;
+      if (ch.foli) ch.foli.visible = this.svis[i * 2 + 1] === 1;
+    }
+  }
+
+  /**
+   * Aparta la cámara de cualquier sólido: el near plane (0.15 m) con FOV/aspecto altos recorta una esfera de ~0.3-0.45 m alrededor del ojo;
+   * si toca un muro se vería el interior hueco (caras traseras descartadas) y el vacío bajo el edificio. Empuja por el eje de menor penetración.
+   */
+  clearCamera(p: THREE.Vector3, r: number) {
+    const q = this.tmp;
+    for (let it = 0; it < 6; it++) {
+      if (this.query(p.x - r, p.y - r, p.z - r, p.x + r, p.y + r, p.z + r, q) === 0) return;
+      const bx = this.bx;
+      let bestD = Infinity, ax = -1, sg = 0;
+      for (let k = 0; k < q.length; k++) {
+        const o = q[k] * 6;
+        const cand: [number, number, number][] = [
+          [bx[o + 3] - (p.x - r), 0, 1], [(p.x + r) - bx[o], 0, -1],
+          [bx[o + 4] - (p.y - r), 1, 1], [(p.y + r) - bx[o + 1], 1, -1],
+          [bx[o + 5] - (p.z - r), 2, 1], [(p.z + r) - bx[o + 2], 2, -1],
+        ];
+        for (const [d, a, s] of cand) if (d < bestD) { bestD = d; ax = a; sg = s; }
+      }
+      if (ax < 0) return;
+      if (ax === 0) p.x += sg * bestD; else if (ax === 1) p.y += sg * bestD; else p.z += sg * bestD;
     }
   }
 }

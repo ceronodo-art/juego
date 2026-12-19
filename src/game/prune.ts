@@ -42,7 +42,7 @@ export function emptyReport(): PruneReport {
 }
 
 /** ¿La cara (eje a, signo s) de la caja i está cubierta? Devuelve -1 no, -2 cubierta por unión, j>=0 cubierta íntegra por la caja j. */
-function faceCover(i: number, a: number, s: number, cand: number[], mn: Float64Array, mx: Float64Array, rects: number[]): number {
+export function faceCover(i: number, a: number, s: number, cand: number[], mn: Float64Array, mx: Float64Array, rects: number[]): number {
   const u = (a + 1) % 3, v = (a + 2) % 3;
   const p = s > 0 ? mx[i * 3 + a] : mn[i * 3 + a];
   const u0 = mn[i * 3 + u], u1 = mx[i * 3 + u], v0 = mn[i * 3 + v], v1 = mx[i * 3 + v];

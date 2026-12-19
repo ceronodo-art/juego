@@ -1,0 +1,110 @@
+import { faceCover } from "./prune";
+
+/**
+ * Máscara de CARAS visibles por caja (misma demostración que la poda de cajas, pero cara a cara).
+ * Una cara se descarta si:
+ *   · es la inferior apoyada en y = 0 (mira hacia abajo; ya no existe suelo bajo la huella),
+ *   · está cubierta (la losa de 1 mm justo fuera de la cara está ocupada por otras cajas sólidas del MISMO chunk, solas o en unión),
+ *   · otra cara COPLANAR con la misma normal y del mismo chunk la contiene entera (evita z-fighting entre ambas).
+ * Las cajas con las 6 caras descartadas desaparecen (equivale a la poda anterior). Solo se usan cajas del mismo chunk:
+ * comparten malla, visibilidad, material y pase de sombras, así que una cara y quien la tapa se dibujan siempre juntas.
+ *
+ * Bits: 0 = +Y, 1 = +X, 2 = −X, 3 = +Z, 4 = −Z, 5 = −Y.
+ */
+export interface BoxInst { x: number; y: number; z: number; sx: number; sy: number; sz: number }
+export interface FaceReport { boxes: number; kept: number; facesTotal: number; facesKept: number; coveredFaces: number; groundBottoms: number; coplanarDropped: number; ms: number }
+
+const FACE_A = [1, 0, 0, 2, 2, 1], FACE_S = [1, 1, -1, 1, -1, -1];
+const T = 1e-4, D = 1e-3;
+
+export function maskFaces<I extends BoxInst>(solid: Map<number, I[]>): { map: Map<number, { list: I[]; mask: Uint8Array }>; report: FaceReport } {
+  const t0 = performance.now();
+  const rep: FaceReport = { boxes: 0, kept: 0, facesTotal: 0, facesKept: 0, coveredFaces: 0, groundBottoms: 0, coplanarDropped: 0, ms: 0 };
+  const out = new Map<number, { list: I[]; mask: Uint8Array }>();
+  const rects: number[] = [];
+  solid.forEach((list, key) => {
+    const n = list.length;
+    rep.boxes += n;
+    const mn = new Float64Array(n * 3), mx = new Float64Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      const o = list[i];
+      mn[i * 3] = o.x - o.sx / 2; mn[i * 3 + 1] = o.y - o.sy / 2; mn[i * 3 + 2] = o.z - o.sz / 2;
+      mx[i * 3] = o.x + o.sx / 2; mx[i * 3 + 1] = o.y + o.sy / 2; mx[i * 3 + 2] = o.z + o.sz / 2;
+    }
+    const GC = 16; let gox = Infinity, goz = Infinity;
+    for (let i = 0; i < n; i++) { gox = Math.min(gox, mn[i * 3]); goz = Math.min(goz, mn[i * 3 + 2]); }
+    gox -= 1; goz -= 1;
+    const grid = new Map<number, number[]>();
+    for (let i = 0; i < n; i++) {
+      const a0 = Math.floor((mn[i * 3] - gox) / GC), a1 = Math.floor((mx[i * 3] - gox) / GC), b0 = Math.floor((mn[i * 3 + 2] - goz) / GC), b1 = Math.floor((mx[i * 3 + 2] - goz) / GC);
+      for (let gz = b0; gz <= b1; gz++) for (let gx = a0; gx <= a1; gx++) { const k = gz * 65536 + gx; const c = grid.get(k); if (c) c.push(i); else grid.set(k, [i]); }
+    }
+    const seen = new Int32Array(n); let sid = 0;
+    const mask = new Uint8Array(n); // 1 = cara oculta
+    const dead = new Uint8Array(n);
+    const cand: number[] = [];
+    const keepList: I[] = [], keepMask: number[] = [];
+    // 1ª pasada: cajas enterradas y duplicadas exactas (la más antigua manda)
+    for (let i = 0; i < n; i++) if (mx[i * 3 + 1] <= 0) dead[i] = 1;
+    const candOf = (i: number) => {
+      cand.length = 0; sid++;
+      const gx0 = Math.floor((mn[i * 3] - D - gox) / GC), gx1 = Math.floor((mx[i * 3] + D - gox) / GC);
+      const gz0 = Math.floor((mn[i * 3 + 2] - D - goz) / GC), gz1 = Math.floor((mx[i * 3 + 2] + D - goz) / GC);
+      for (let gz = gz0; gz <= gz1; gz++) for (let gx = gx0; gx <= gx1; gx++) {
+        const cell = grid.get(gz * 65536 + gx); if (!cell) continue;
+        for (let q = 0; q < cell.length; q++) {
+          const j = cell[q];
+          if (j === i || seen[j] === sid || dead[j]) continue;
+          seen[j] = sid;
+          if (mn[j * 3] > mx[i * 3] + D || mx[j * 3] < mn[i * 3] - D || mn[j * 3 + 1] > mx[i * 3 + 1] + D || mx[j * 3 + 1] < mn[i * 3 + 1] - D ||
+              mn[j * 3 + 2] > mx[i * 3 + 2] + D || mx[j * 3 + 2] < mn[i * 3 + 2] - D) continue;
+          cand.push(j);
+        }
+      }
+    };
+    for (let i = 0; i < n; i++) {
+      if (dead[i]) continue;
+      candOf(i);
+      for (const j of cand) {
+        if (j >= i) continue;
+        let same = true;
+        for (let k = 0; k < 3; k++) if (Math.abs(mn[j * 3 + k] - mn[i * 3 + k]) > 1e-6 || Math.abs(mx[j * 3 + k] - mx[i * 3 + k]) > 1e-6) { same = false; break; }
+        if (same) { dead[i] = 1; break; }
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      if (dead[i]) continue;
+      candOf(i);
+      let m = 0, kept = 0;
+      for (let fi = 0; fi < 6; fi++) {
+        rep.facesTotal++;
+        const a = FACE_A[fi], s = FACE_S[fi];
+        if (a === 1 && s < 0 && mn[i * 3 + 1] <= T) { m |= 1 << fi; rep.groundBottoms++; continue; }
+        if (faceCover(i, a, s, cand, mn, mx, rects) !== -1) { m |= 1 << fi; rep.coveredFaces++; continue; }
+        // cara coplanar contenida en otra (misma normal): se conserva la mayor (a igual tamaño, la de menor índice)
+        const u = (a + 1) % 3, v = (a + 2) % 3;
+        const p = s > 0 ? mx[i * 3 + a] : mn[i * 3 + a];
+        const u0 = mn[i * 3 + u], u1 = mx[i * 3 + u], v0 = mn[i * 3 + v], v1 = mx[i * 3 + v];
+        let drop = false;
+        for (const j of cand) {
+          const pj = s > 0 ? mx[j * 3 + a] : mn[j * 3 + a];
+          if (Math.abs(pj - p) > T) continue;
+          const ju0 = mn[j * 3 + u], ju1 = mx[j * 3 + u], jv0 = mn[j * 3 + v], jv1 = mx[j * 3 + v];
+          if (ju0 <= u0 + T && ju1 >= u1 - T && jv0 <= v0 + T && jv1 >= v1 - T) {
+            const equal = Math.abs((ju1 - ju0) - (u1 - u0)) < 2 * T && Math.abs((jv1 - jv0) - (v1 - v0)) < 2 * T;
+            if (!equal || j < i) { drop = true; break; }
+          }
+        }
+        if (drop) { m |= 1 << fi; rep.coplanarDropped++; continue; }
+        kept++;
+      }
+      rep.facesKept += kept;
+      if (kept > 0) { keepList.push(list[i]); keepMask.push(m); }
+    }
+    rep.kept += keepList.length;
+    mask.set(keepMask);
+    out.set(key, { list: keepList, mask: mask.subarray(0, keepList.length) });
+  });
+  rep.ms = performance.now() - t0;
+  return { map: out, report: rep };
+}
