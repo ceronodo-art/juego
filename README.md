@@ -74,3 +74,9 @@ Requieren `playwright` y `pngjs` instalados **fuera** del proyecto (`NODE_PATH`)
 * `touch-test.mjs <index.html> <prefijo> [w h]` — multitouch real (CDP), rotación, tablets, editor, mando simulado, pérdida de contexto, visibilidad.
 
 Detalle de cambios, mediciones y límites: `docs/optimizacion-v2/INFORME.md`. El informe de la versión anterior sigue en `docs/RENDIMIENTO.md`.
+
+
+## Optimización v3 (orden de dibujo, geometría invisible, niebla, anti-alias de shader)
+
+Todo detrás de flags A/B: `?opt=none` (versión anterior), `?off=order,prune,fogCull,farCheap,shaderAA,skylineFix,emisOffset,shadowTrim`, `?debug=1` (panel de medida/diagnóstico).
+Informe, tablas y cómo reproducir: `docs/optimizacion-v3/INFORME.md`. Tests: `npx tsx tests/ab.test.ts` (bx/query/trayectoria/rayos), `tests/shaders.ts`, `tests/overdraw-sim.ts`, `tests/invisibles.ts`.

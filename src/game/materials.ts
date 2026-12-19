@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { atmos } from "./atmosphere";
+import { OPT } from "./opt";
 
 // Uniformes compartidos por todos los materiales (se actualizan una vez por frame).
 export const shared = {
@@ -30,6 +31,15 @@ float fbm(vec2 p){
   for(int i=0;i<OCT;i++){ v+=a*vn(p); p=p*2.03+vec2(17.1,9.2); a*=.5; }
   return v;
 }
+// Versiones FILTRADAS por huella de píxel. fw = tamaño del píxel medido en celdas de ruido de esa frecuencia.
+// Cuando la celda es más pequeña que ~1 píxel el ruido ya no es resoluble (alias / moiré): se sustituye por su media (0.5) y
+// además se ahorra el cálculo. Con fw = 0 (flag shaderAA apagado) son EXACTAMENTE vn / fbm.
+float vnw(vec2 p, float fw){ float w = 1. - smoothstep(0.3, 0.9, fw); return w > 0.001 ? mix(0.5, vn(p), w) : 0.5; }
+float fbmw(vec2 p, float fw){
+  float v=0., a=.5;
+  for(int i=0;i<OCT;i++){ v += a*vnw(p, fw); p=p*2.03+vec2(17.1,9.2); a*=.5; fw*=2.03; }
+  return v;
+}
 `;
 
 const WALL_GLSL = /* glsl */ `
@@ -45,15 +55,22 @@ const WALL_GLSL = /* glsl */ `
   if (abs(N.x) > 0.5) { uv = vec2(P.z, P.y); edgeH = (0.5 - abs(vLocal.z)) * vSize.z; Tn = vec3(0., 0., 1.); }
   else if (abs(N.z) > 0.5) { uv = vec2(P.x, P.y); edgeH = (0.5 - abs(vLocal.x)) * vSize.x; }
   else { uv = P.xz; edgeH = min((0.5 - abs(vLocal.x)) * vSize.x, (0.5 - abs(vLocal.z)) * vSize.z); }
+  // huella del píxel sobre la superficie (metros de 'uv' por píxel). Base de todo el filtrado anti-alias/moiré.
+  #ifdef AA
+    vec2 fuv = fwidth(uv);
+  #else
+    vec2 fuv = vec2(0.);
+  #endif
+  float fpx = max(fuv.x, fuv.y);
   float styleI = floor(vStyle + 0.5);
   float bH = h21(floor(vSize.xz) + vSize.y * 0.37);
 
   #ifdef LODMID
-    float mott = vn(uv*0.43 + 3.1)*0.62 + vn(uv*1.3)*0.38;
+    float mott = vnw(uv*0.43 + 3.1, fpx*0.43)*0.62 + vnw(uv*1.3, fpx*1.3)*0.38;
     float grain = 0.5;
   #else
-    float mott = fbm(uv*0.43 + 3.1);
-    float grain = vn(uv*6.0)*0.6 + vn(uv*23.0)*0.4;
+    float mott = fbmw(uv*0.43 + 3.1, fpx*0.43);
+    float grain = vnw(uv*6.0, fpx*6.0)*0.6 + vnw(uv*23.0, fpx*23.0)*0.4;
   #endif
   float c = 0.64 * (0.70 + 0.62*mott) * (0.92 + 0.16*grain*(1.-fdist*0.7));
   c *= 0.9 + 0.2*bH;
@@ -63,10 +80,11 @@ const WALL_GLSL = /* glsl */ `
   float rough0 = 0.93 - 0.12*mott;
 
   if (side) {
+    float fws = max(fuv.x*1.35, fuv.y*0.07);
     #ifdef LODMID
-      float streak = vn(vec2(uv.x*1.35, uv.y*0.07 + 4.));
+      float streak = vnw(vec2(uv.x*1.35, uv.y*0.07 + 4.), fws);
     #else
-      float streak = fbm(vec2(uv.x*1.35, uv.y*0.07 + 4.));
+      float streak = fbmw(vec2(uv.x*1.35, uv.y*0.07 + 4.), fws);
     #endif
     c *= 0.74 + 0.5*streak;
     c *= mix(0.58, 1., smoothstep(0., 10., P.y));
@@ -74,35 +92,41 @@ const WALL_GLSL = /* glsl */ `
     if (styleI < 4.5) {
       float bi = floor(uv.y*3.3333);
       float bl = abs(fract(uv.y*3.3333) - 0.5);
-      float board = smoothstep(0.43, 0.5, bl);
-      c *= 0.95 + 0.1*h21(vec2(bi, floor(uv.x/2.4)));
+      // tablas de encofrado (0.3 m): líneas de 2 cm y tinte por tabla → se promedian cuando el píxel ya las supera
+      float board = smoothstep(0.43, 0.5, bl) * (1. - smoothstep(0.03, 0.12, fpx));
+      float rowF = smoothstep(0.15, 0.5, fpx);
+      c *= 0.95 + 0.1*mix(h21(vec2(bi, floor(uv.x/2.4))), 0.5, rowF);
       c *= 1. - 0.12*board*nearF;
       gH -= 0.012*board;
       vec2 cellJ = vec2(7.2, 3.6);
       vec2 pj = abs(fract(uv/cellJ + 0.5) - 0.5) * cellJ;
-      float joint = 1. - smoothstep(0.03, 0.10, min(pj.x, pj.y));
+      // juntas de paneles (3–10 cm): borde ensanchado por la huella del píxel y, si es mayor que la junta, cobertura media
+      float joint = 1. - smoothstep(0.03 - 0.5*fpx, 0.10 + 0.5*fpx, min(pj.x, pj.y));
+      joint = mix(joint, 0.054, smoothstep(0.1, 0.3, fpx));
       c *= 1. - 0.38*joint;
       gH -= 0.05*joint;
     }
   } else {
     // azoteas / losas: grava, juntas, manchas de agua y charcos que reflejan el cielo
-    float jt = 1. - smoothstep(0.02, 0.09, min(abs(fract(uv.x/5.+0.5)-0.5)*5., abs(fract(uv.y/5.+0.5)-0.5)*5.));
-    c *= 0.82 + 0.3*vn(uv*1.7);
+    float jt = 1. - smoothstep(0.02 - 0.5*fpx, 0.09 + 0.5*fpx, min(abs(fract(uv.x/5.+0.5)-0.5)*5., abs(fract(uv.y/5.+0.5)-0.5)*5.));
+    jt = mix(jt, 0.044, smoothstep(0.1, 0.3, fpx));
+    c *= 0.82 + 0.3*vnw(uv*1.7, fpx*1.7);
     c *= 1. - 0.35*jt;
     gH -= 0.03*jt;
-    float pr = vn(uv*0.18 + 7.)*0.65 + vn(uv*0.55 + 2.)*0.35;
+    float pr = vnw(uv*0.18 + 7., fpx*0.18)*0.65 + vnw(uv*0.55 + 2., fpx*0.55)*0.35;
     wetM = smoothstep(0.58 - uWet*0.12, 0.66 - uWet*0.12, pr) * (0.2 + 0.8*uWet);
   }
 
   #ifndef LODMID
   {
     // desgaste de bordes (pintura/mortero saltado) y grietas finas
-    float wearN = vn(uv*7.3 + 11.);
+    float wearN = vnw(uv*7.3 + 11., fpx*7.3);
     float edgeW = (1. - smoothstep(0., 0.28, edgeH)) * smoothstep(0.3, 0.8, wearN) * nearF;
     c = mix(c, c*1.38 + 0.04, edgeW);
     gH += edgeW*0.02;
     rough0 += edgeW*0.04;
-    float crk = 1. - smoothstep(0., 0.02, abs(vn(uv*vec2(0.9, 0.55) + vec2(3., 9.))*0.6 + vn(uv*2.3 + 1.)*0.4 - 0.5));
+    float crkN = vnw(uv*vec2(0.9, 0.55) + vec2(3., 9.), max(fuv.x*0.9, fuv.y*0.55))*0.6 + vnw(uv*2.3 + 1., fpx*2.3)*0.4;
+    float crk = (1. - smoothstep(0., 0.02, abs(crkN - 0.5))) * (1. - smoothstep(0.03, 0.15, fpx)); // líneas finas: se desvanecen antes de aliasar
     c *= 1. - 0.5*crk*nearF;
     gH -= crk*0.02*nearF;
   }
@@ -115,6 +139,7 @@ const WALL_GLSL = /* glsl */ `
   if (styleI > 4.5) {
     // contenedor pintado y corrugado
     float cor = sin(uv.x*18.85)*0.5 + 0.5;
+    cor = mix(0.5, cor, 1. - smoothstep(0.1, 0.3, fuv.x)); // corrugado de 0.33 m: se promedia a distancia
     albedo = vec3(0.55 + 0.35*cor) * (0.75 + 0.4*mott) * (side ? 1.0 : 0.9);
     albedo *= mix(0.65, 1., smoothstep(0., 3., P.y));
     gH = side ? cor*0.05 : gH;
@@ -141,27 +166,40 @@ const WALL_GLSL = /* glsl */ `
     vec2 m = (fract(cc) - 0.5) * cell; m.y -= yo;
     vec2 q = abs(m) - win*0.5;
     float d = max(q.x, q.y);
-    float inside = (1. - step(0., d)) * okY * okE;
+    #ifdef AA
+      float aaw = max(0.5*fpx, 1e-4);
+      float inside = (1. - smoothstep(-aaw, aaw, d)) * okY * okE; // borde con cobertura analítica (sin escalones)
+    #else
+      float inside = (1. - step(0., d)) * okY * okE;
+    #endif
     float frame = smoothstep(0.55, 0.0, d) * (1. - inside) * okY * okE;
-    albedo *= 1. - 0.42*frame;
-    gH -= 0.02 * frame;
+    // La rejilla se promedia cuando la celda mide menos de ~3 píxeles (moiré y "puntitos" de ventanas lejanas)
+    float cellPx = fpx / min(cell.x, cell.y);
+    float lodW = 1. - smoothstep(0.18, 0.5, cellPx);
+    float winMean = win.x*win.y/(cell.x*cell.y) * okY * okE;
+    float frameMean = clamp((win.x + 0.55)*(win.y + 0.55)/(cell.x*cell.y) - win.x*win.y/(cell.x*cell.y), 0., 1.) * 0.5 * okY * okE;
+    albedo *= 1. - 0.42*mix(frameMean, frame, lodW);
+    gH -= 0.02 * frame * lodW;
     #ifndef LODMID
     {
       // alféizar y manchas de escorrentía bajo la ventana
       float wy = -win.y*0.5;
       float sill = step(abs(m.x), win.x*0.5 + 0.12) * step(wy - 0.16, m.y) * step(m.y, wy) * okY * okE;
-      albedo *= 1. + 0.18*sill; gH += 0.03*sill;
+      albedo *= 1. + 0.18*sill*lodW; gH += 0.03*sill*lodW;
       float stain = step(abs(m.x), win.x*0.5) * smoothstep(wy - 1.7, wy, m.y) * step(m.y, wy) * (0.3 + 0.7*vn(vec2(uv.x*7., uv.y*0.5))) * okY * okE;
-      albedo *= 1. - 0.3*stain*nearF;
+      albedo *= 1. - 0.3*stain*nearF*lodW;
     }
     #endif
-    if (inside > 0.5) {
-      vec3 vd = toP / max(dist, 1e-3);
-      float fres = pow(1. - abs(dot(vd, N)), 2.5);
+    float wd = inside * lodW;             // cristal resoluble
+    float wa = winMean * (1. - lodW);     // cristal promediado (lejos)
+    vec3 alb0 = albedo; float rg0 = rough; float gH0 = gH;
+    vec3 vd = toP / max(dist, 1e-3);
+    float fres = pow(1. - abs(dot(vd, N)), 2.5);
+    vec3 glassC = mix(vec3(0.012, 0.017, 0.024), uSkyTint*0.55, 0.25 + 0.75*fres);
+    if (wd > 0.02) {
       float hh = h21(id + vec2(vSize.x*0.131 + vSize.y*0.071, vSize.z*0.17) + N.xz*7.3);
       float hh2 = h21(id*1.7 + vec2(vSize.z*0.3, vSize.x*0.11) + 3.3);
-      vec3 glass = mix(vec3(0.012, 0.017, 0.024), uSkyTint*0.55, 0.25 + 0.75*fres);
-      albedo = glass;
+      albedo = glassC;
       rough = 0.07;
       float litP = 0.07 + uNight*0.30;
       bool lit = hh < litP;
@@ -204,9 +242,21 @@ const WALL_GLSL = /* glsl */ `
       } else if (lit) { emi = warm * litAmt; albedo *= 0.2; }
       #endif
       gH = 0.;
+      // mezcla por cobertura (bordes con AA / transición a la rejilla promediada). Con wd = 1 es idéntico al original.
+      albedo = mix(alb0, albedo, wd); rough = mix(rg0, rough, wd); emi *= wd; gH = mix(gH0, gH, wd);
+    }
+    if (wa > 0.001) {
+      // ventanas lejanas: cristal medio + brillo medio de las encendidas (sin chispas individuales)
+      float litPa = 0.07 + uNight*0.30;
+      vec3 warmA = mix(vec3(1.0, 0.62, 0.28), vec3(0.45, 0.78, 1.0), 0.18);
+      float litAa = (0.3 + 1.3*uNight) * 0.875;
+      albedo = mix(albedo, glassC * (1. - 0.7*litPa), wa);
+      rough = mix(rough, 0.07, wa);
+      emi += warmA * litAa * litPa * wa;
     }
   }
   float ao = side ? mix(0.62, 1., smoothstep(0., 3.5, P.y)) : 1.0;
+  gH *= 1. - smoothstep(0.04, 0.25, fpx); // el micro-relieve (cm) no es resoluble a distancia: sin bump → sin destellos en juntas
   diffuseColor.rgb *= albedo * ao;
   gRough = rough;
   gEmit = emi;
@@ -219,6 +269,13 @@ const GROUND_GLSL = /* glsl */ `
   float dist = length(vWPos - cameraPosition);
   float fdist = smoothstep(70., 260., dist);
   float far2 = smoothstep(120., 420., dist);
+  // huella del píxel sobre el suelo en cada eje (a ras de suelo es enorme en profundidad: ahí nacen el moiré y los dientes de las marcas)
+  #ifdef AA
+    vec2 fp2 = fwidth(P2);
+  #else
+    vec2 fp2 = vec2(0.);
+  #endif
+  float fpn = 0.5*(fp2.x + fp2.y);
   const float HALFM = ${MAP_HALF.toFixed(1)};
   const float PITCH_ = ${PITCH.toFixed(1)};
   vec2 q = P2 + HALFM;
@@ -236,18 +293,18 @@ const GROUND_GLSL = /* glsl */ `
   float pudT = 0.60 - uWet*0.13;
   float mott, grain, pud, crack = 0., pat = 0., moss;
   if (nearD) {
-    mott = fbm(P2*0.35);
-    grain = vn(P2*5.)*0.6 + vn(P2*21.)*0.4;
-    pud = smoothstep(pudT, pudT + 0.08, fbm(P2*0.05 + 31.));
-    float cr = abs(fbm(P2*0.8 + 7.) - 0.5);
-    crack = 1. - smoothstep(0.0, 0.014, cr);
-    pat = smoothstep(0.7, 0.72, fbm(P2*0.09 + 12.));
-    moss = smoothstep(0.52, 0.78, fbm(P2*0.06 + 50.));
+    mott = fbmw(P2*0.35, fpn*0.35);
+    grain = vnw(P2*5., fpn*5.)*0.6 + vnw(P2*21., fpn*21.)*0.4;
+    pud = smoothstep(pudT, pudT + 0.08, fbmw(P2*0.05 + 31., fpn*0.05));
+    float cr = abs(fbmw(P2*0.8 + 7., fpn*0.8) - 0.5);
+    crack = (1. - smoothstep(0.0, 0.014, cr)) * (1. - smoothstep(0.03, 0.15, fpn));
+    pat = smoothstep(0.7, 0.72, fbmw(P2*0.09 + 12., fpn*0.09));
+    moss = smoothstep(0.52, 0.78, fbmw(P2*0.06 + 50., fpn*0.06));
   } else {
-    mott = vn(P2*0.35)*0.65 + vn(P2*0.1 + 3.)*0.35;
+    mott = vnw(P2*0.35, fpn*0.35)*0.65 + vnw(P2*0.1 + 3., fpn*0.1)*0.35;
     grain = 0.5;
-    pud = smoothstep(pudT, pudT + 0.08, vn(P2*0.05 + 31.)*0.62 + vn(P2*0.13)*0.3 + 0.04);
-    moss = smoothstep(0.52, 0.78, vn(P2*0.06 + 50.)*0.7 + 0.15);
+    pud = smoothstep(pudT, pudT + 0.08, vnw(P2*0.05 + 31., fpn*0.05)*0.62 + vnw(P2*0.13, fpn*0.13)*0.3 + 0.04);
+    moss = smoothstep(0.52, 0.78, vnw(P2*0.06 + 50., fpn*0.06)*0.7 + 0.15);
   }
   vec3 col; float rough = 0.9;
   gH = (grain - 0.5)*0.02*(1.-fdist);
@@ -259,40 +316,37 @@ const GROUND_GLSL = /* glsl */ `
     gH -= 0.03*crack*(1.-fdist);
     rough = 0.85;
     float mk = 0.;
-    vec3 mcol = vec3(0.8);
+    vec3 mcol = vec3(0.85, 0.62, 0.1);
+    // marcas viales filtradas: banda con borde ensanchado por la huella lateral; discontinuas con onda cuadrada filtrada
     if (roadA && !roadB) {
       float lat = dd.x;
       bool ave = hw.x > 10.;
       if (ave) {
-        mk += step(0.22, lat) * step(lat, 0.42) + step(0.62, lat) * step(lat, 0.82);
-        mcol = vec3(0.85, 0.62, 0.1);
-        float dash = step(abs(lat - 8.5), 0.11) * step(fract(P2.y/9.), 0.5);
-        float edge = step(abs(lat - 16.2), 0.13);
+        mk += band(lat, 0.32, 0.10, fp2.x) + band(lat, 0.72, 0.10, fp2.x);
+        float dash = band(lat, 8.5, 0.11, fp2.x) * sqw(P2.y, 9., 0.5, fp2.y);
+        float edge = band(lat, 16.2, 0.13, fp2.x);
         col = mix(col, vec3(0.7), clamp(dash + edge, 0., 1.) * (0.4 + 0.6*grain) * (1.-far2));
       } else {
-        mk += step(lat, 0.11) * step(fract(P2.y/8.), 0.55);
-        mcol = vec3(0.85, 0.62, 0.1);
-        float edge = step(abs(lat - 8.3), 0.11);
+        mk += band(lat, 0.0, 0.11, fp2.x) * sqw(P2.y, 8., 0.55, fp2.y);
+        float edge = band(lat, 8.3, 0.11, fp2.x);
         col = mix(col, vec3(0.7), edge * (0.4 + 0.6*grain) * (1.-far2));
       }
-      float cw = step(hw.y + 1.5, dd.y) * step(dd.y, hw.y + 5.0) * step(fract(P2.x/1.2), 0.55);
+      float cw = edgeStep(hw.y + 1.5, dd.y, fp2.y) * (1. - edgeStep(hw.y + 5.0, dd.y, fp2.y)) * sqw(P2.x, 1.2, 0.55, fp2.x);
       col = mix(col, vec3(0.75), cw * (0.35 + 0.5*grain) * (1.-far2));
     } else if (roadB && !roadA) {
       float lat = dd.y;
       bool ave = hw.y > 10.;
       if (ave) {
-        mk += step(0.22, lat) * step(lat, 0.42) + step(0.62, lat) * step(lat, 0.82);
-        mcol = vec3(0.85, 0.62, 0.1);
-        float dash = step(abs(lat - 8.5), 0.11) * step(fract(P2.x/9.), 0.5);
-        float edge = step(abs(lat - 16.2), 0.13);
+        mk += band(lat, 0.32, 0.10, fp2.y) + band(lat, 0.72, 0.10, fp2.y);
+        float dash = band(lat, 8.5, 0.11, fp2.y) * sqw(P2.x, 9., 0.5, fp2.x);
+        float edge = band(lat, 16.2, 0.13, fp2.y);
         col = mix(col, vec3(0.7), clamp(dash + edge, 0., 1.) * (0.4 + 0.6*grain) * (1.-far2));
       } else {
-        mk += step(lat, 0.11) * step(fract(P2.x/8.), 0.55);
-        mcol = vec3(0.85, 0.62, 0.1);
-        float edge = step(abs(lat - 8.3), 0.11);
+        mk += band(lat, 0.0, 0.11, fp2.y) * sqw(P2.x, 8., 0.55, fp2.x);
+        float edge = band(lat, 8.3, 0.11, fp2.y);
         col = mix(col, vec3(0.7), edge * (0.4 + 0.6*grain) * (1.-far2));
       }
-      float cw = step(hw.x + 1.5, dd.x) * step(dd.x, hw.x + 5.0) * step(fract(P2.y/1.2), 0.55);
+      float cw = edgeStep(hw.x + 1.5, dd.x, fp2.x) * (1. - edgeStep(hw.x + 5.0, dd.x, fp2.x)) * sqw(P2.y, 1.2, 0.55, fp2.y);
       col = mix(col, vec3(0.75), cw * (0.35 + 0.5*grain) * (1.-far2));
     }
     col = mix(col, mcol * (0.45 + 0.4*grain), clamp(mk, 0., 1.) * (1.-far2));
@@ -305,7 +359,7 @@ const GROUND_GLSL = /* glsl */ `
       float hwL = axA ? hw.x : hw.y;
       float laneC = hwL*0.5;
       float tr = abs(abs(lat2 - laneC) - 0.9);
-      float track = (1. - smoothstep(0.12, 0.5, tr)) * (0.35 + 0.65*vn(vec2(along*0.35, lat2*2.)));
+      float track = (1. - smoothstep(0.12, 0.5, tr)) * (0.35 + 0.65*vnw(vec2(along*0.35, lat2*2.), fpn*2.));
       col *= 1. - 0.3*track;
       rough = mix(rough, 0.32, track*0.85);
       vec2 mp = vec2(lat2 - laneC, mod(along + 17., 34.) - 17.);
@@ -313,12 +367,14 @@ const GROUND_GLSL = /* glsl */ `
       float man = 1. - smoothstep(0.55, 0.6, mr);
       float ring = smoothstep(0.5, 0.55, mr) * (1. - smoothstep(0.6, 0.66, mr));
       float grate = 0.5 + 0.5*step(0.5, fract(mp.x*9.));
+      grate = mix(0.75, grate, 1. - smoothstep(0.02, 0.08, fpn)); // rejilla de 11 cm: promedio a distancia
       col = mix(col, vec3(0.05, 0.045, 0.04)*grate, man);
       col *= 1. - 0.35*ring;
       rough = mix(rough, 0.45, man);
       gH -= 0.012*man;
       vec2 dp = vec2(lat2 - hwL + 0.35, mod(along + 9., 48.) - 24.);
       float drain = step(abs(dp.x), 0.28) * step(abs(dp.y), 0.9) * step(0.5, fract(dp.y*5.));
+      drain *= 1. - smoothstep(0.04, 0.2, fpn);
       col *= 1. - 0.75*drain;
       gH -= 0.02*drain;
     }
@@ -328,10 +384,14 @@ const GROUND_GLSL = /* glsl */ `
     col *= 1. - 0.45*pud;
     rough = mix(rough, 0.04, pud);
   } else if (walk) {
-    float joint = 1. - smoothstep(0.015, 0.06, min(abs(fract(P2.x/2.+0.5)-0.5), abs(fract(P2.y/2.+0.5)-0.5)));
+    // juntas de losa cada 2 m (3–12 cm): borde ensanchado por la huella; a distancia, cobertura media
+    vec2 fc = fp2/2.;
+    float jx = abs(fract(P2.x/2.+0.5)-0.5), jy = abs(fract(P2.y/2.+0.5)-0.5);
+    float joint = max(1. - smoothstep(0.015 - 0.5*fc.x, 0.06 + 0.5*fc.x, jx), 1. - smoothstep(0.015 - 0.5*fc.y, 0.06 + 0.5*fc.y, jy));
+    joint = mix(joint, 0.14, smoothstep(0.1, 0.35, max(fc.x, fc.y)));
     col = vec3(0.30) * (0.7 + 0.6*mott) * (0.9 + 0.2*grain);
     float edgeD = min(abs(dd.x - hw.x), abs(dd.y - hw.y));
-    float curbL = 1. - smoothstep(0.0, 0.4, edgeD);
+    float curbL = 1. - smoothstep(0.0 - 0.5*fpn, 0.4 + 0.5*fpn, edgeD);
     col *= 1. + 0.5*curbL;
     col *= 1. - 0.4*joint*(1.-fdist);
     col *= 1. - 0.18*uWet;
@@ -340,7 +400,9 @@ const GROUND_GLSL = /* glsl */ `
     rough = mix(0.88, 0.08, pud);
     rough = mix(rough, 0.3, uWet*0.5);
   } else {
-    float joint = 1. - smoothstep(0.02, 0.07, min(abs(fract(P2.x/6.+0.5)-0.5)*6., abs(fract(P2.y/6.+0.5)-0.5)*6.));
+    float jx = abs(fract(P2.x/6.+0.5)-0.5)*6., jy = abs(fract(P2.y/6.+0.5)-0.5)*6.;
+    float joint = max(1. - smoothstep(0.02 - 0.5*fp2.x, 0.07 + 0.5*fp2.x, jx), 1. - smoothstep(0.02 - 0.5*fp2.y, 0.07 + 0.5*fp2.y, jy));
+    joint = mix(joint, 0.03, smoothstep(0.3, 1.0, max(fp2.x, fp2.y)));
     col = vec3(0.26) * (0.65 + 0.7*mott) * (0.9 + 0.2*grain);
     col = mix(col, vec3(0.07, 0.10, 0.045) * (0.6 + grain), moss*0.8);
     col *= 1. - 0.45*joint*(1.-fdist);
@@ -350,9 +412,24 @@ const GROUND_GLSL = /* glsl */ `
     float outer = smoothstep(${(MAP_HALF + 18).toFixed(1)}, ${(MAP_HALF + 40).toFixed(1)}, max(abs(P2.x), abs(P2.y)));
     col = mix(col, vec3(0.2, 0.165, 0.13)*(0.6+0.8*mott), outer);
   }
+  gH *= 1. - smoothstep(0.04, 0.25, fpn);
   diffuseColor.rgb *= col;
   gRough = rough;
   gEmit = vec3(0.);
+}
+`;
+
+// helpers de patrones procedurales filtrados (suelo). Con footprint 0 (shaderAA apagado) reproducen step() del original.
+const PATTERN_GLSL = /* glsl */ `
+// banda |x-c| < hw con borde ensanchado por la huella fw (área conservada)
+float band(float x, float c, float hw, float fw){ float f = max(fw, 1e-4); return 1. - smoothstep(hw - 0.5*f, hw + 0.5*f, abs(x - c)); }
+// step(edge, x) filtrado
+float edgeStep(float edge, float x, float fw){ float f = max(fw, 1e-4); return smoothstep(edge - 0.5*f, edge + 0.5*f, x); }
+// onda cuadrada de periodo p, 1 durante [0,duty) de cada periodo; se promedia (=duty) si el píxel abarca ~un periodo
+float sqw(float x, float p, float duty, float fw){
+  float u = x / p, w = max(fw / p, 1e-4), f = fract(u);
+  float a = smoothstep(-0.5*w, 0.5*w, f) * (1. - smoothstep(duty - 0.5*w, duty + 0.5*w, f)) + smoothstep(1. - 0.5*w, 1., f) * 0.5;
+  return mix(clamp(a, 0., 1.), duty, smoothstep(0.3, 0.8, w));
 }
 `;
 
@@ -400,6 +477,8 @@ export function makeConcrete(low: boolean, ground = false, lod = 0): THREE.MeshS
         "#include <common>",
         `#include <common>
         ${lod > 0 ? "#define LODMID" : ""}
+        ${lod > 1 ? "#define LODFAR" : ""}
+        ${OPT.shaderAA ? "#define AA" : ""}
         #define OCT ${low || lod > 0 ? 2 : 4}
         uniform float uNight; uniform float uTime; uniform vec3 uSkyTint; uniform float uWet;
         uniform vec3 uCapA; uniform vec3 uCapB; uniform float uCapR; uniform vec3 uSunW;
@@ -413,13 +492,15 @@ export function makeConcrete(low: boolean, ground = false, lod = 0): THREE.MeshS
           float d = length(oa + uSunW*t - ba*h);
           return smoothstep(uCapR*0.5, uCapR + t*0.06 + 0.12, d);
         }
-        ${NOISE_GLSL}`
+        ${NOISE_GLSL}
+        ${ground ? PATTERN_GLSL : ""}`
       )
       .replace("#include <map_fragment>", `#include <map_fragment>\n${ground ? GROUND_GLSL : WALL_GLSL}`)
       .replace("#include <roughnessmap_fragment>", `#include <roughnessmap_fragment>\nroughnessFactor = gRough;`)
       .replace(
         "#include <normal_fragment_maps>",
-        `#include <normal_fragment_maps>
+        // lod 2 (gigantes a >1 km): sin bump por derivadas (el micro-relieve no es resoluble) → menos ALU y sin destellos
+        lod > 1 ? "#include <normal_fragment_maps>" : `#include <normal_fragment_maps>
         {
           vec2 dh = vec2(dFdx(gH), dFdy(gH));
           vec3 sX = dFdx(-vViewPosition); vec3 sY = dFdy(-vViewPosition);
@@ -441,7 +522,7 @@ export function makeConcrete(low: boolean, ground = false, lod = 0): THREE.MeshS
       )
       .replace("#include <emissivemap_fragment>", `#include <emissivemap_fragment>\ntotalEmissiveRadiance += gEmit;`);
   };
-  m.customProgramCacheKey = () => `concrete-${low}-${ground}-${lod}`;
+  m.customProgramCacheKey = () => `concrete-${low}-${ground}-${lod}-${OPT.shaderAA ? "aa" : "raw"}`;
   return m;
 }
 
@@ -471,6 +552,9 @@ export function makeFoliage(): THREE.MeshStandardMaterial {
 /** Emisivo sin iluminación; las instancias con aStyle=1 (farolas, rótulos) solo brillan de noche. */
 export function makeEmissive(): THREE.MeshBasicMaterial {
   const m = new THREE.MeshBasicMaterial({ color: 0xffffff });
+  // Tiras de neón a 4–20 cm de la pared: con depth de 24 bits y near 0.15 la resolución a 300 m es ~4 cm y a 1 km ~40 cm → z-fighting.
+  // polygonOffset en UNIDADES (1 unidad = 1 paso de profundidad, escala solo con la distancia) los acerca a la cámara lo justo.
+  if (OPT.emisOffset) { m.polygonOffset = true; m.polygonOffsetFactor = 0; m.polygonOffsetUnits = -2; }
   m.onBeforeCompile = (sh) => {
     atmos(sh);
     sh.uniforms.uNight = shared.uNight;
@@ -482,6 +566,7 @@ export function makeEmissive(): THREE.MeshBasicMaterial {
       .replace("#include <color_fragment>", "#include <color_fragment>\ndiffuseColor.rgb *= mix(1.0, 0.03 + uNight*1.1, step(0.5, vSt));");
   };
   m.customProgramCacheKey = () => "emissive-night";
+  if (OPT.emisOffset) m.customProgramCacheKey = () => "emissive-night-po";
   return m;
 }
 

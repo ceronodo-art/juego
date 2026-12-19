@@ -1,0 +1,774 @@
+{
+ "resolucion": "480x270",
+ "supuestoCoste": {
+  "sky": 260,
+  "ground": 300,
+  "wall0": 320,
+  "wall1": 130,
+  "far": 70,
+  "emis": 20,
+  "foli": 90
+ },
+ "rows": [
+  {
+   "punto": "P1 0 m fachada",
+   "fogMul": 1,
+   "antes": {
+    "frag": {
+     "sky": 129600,
+     "ground": 62400,
+     "wall0": 73243,
+     "wall1": 2786,
+     "far": 0,
+     "emis": 22,
+     "foli": 0
+    },
+    "cost": 76216380,
+    "costNoSky": 42520380,
+    "calls": 252,
+    "inst": {
+     "wall0": 1879,
+     "wall1": 7842,
+     "far": 0,
+     "emis": 1895,
+     "foli": 1775
+    },
+    "tris": 157520,
+    "visibleChunks": 403,
+    "fogInv": 0
+   },
+   "soloOrden": {
+    "frag": {
+     "sky": 3797,
+     "ground": 52658,
+     "wall0": 72535,
+     "wall1": 2786,
+     "far": 0,
+     "emis": 22,
+     "foli": 407
+    },
+    "cost": 40395070,
+    "costNoSky": 39407850,
+    "calls": 252,
+    "inst": {
+     "wall0": 1879,
+     "wall1": 7842,
+     "far": 0,
+     "emis": 1895,
+     "foli": 1775
+    },
+    "tris": 157520,
+    "visibleChunks": 403,
+    "fogInv": 0
+   },
+   "despues": {
+    "frag": {
+     "sky": 3797,
+     "ground": 52658,
+     "wall0": 72533,
+     "wall1": 2786,
+     "far": 2,
+     "emis": 22,
+     "foli": 407
+    },
+    "cost": 40394570,
+    "costNoSky": 39407350,
+    "calls": 256,
+    "inst": {
+     "wall0": 1764,
+     "wall1": 7790,
+     "far": 65,
+     "emis": 1863,
+     "foli": 1775
+    },
+    "tris": 156740,
+    "visibleChunks": 410,
+    "fogInv": 0
+   }
+  },
+  {
+   "punto": "P2 31 m",
+   "fogMul": 1,
+   "antes": {
+    "frag": {
+     "sky": 129600,
+     "ground": 58010,
+     "wall0": 73576,
+     "wall1": 16851,
+     "far": 0,
+     "emis": 119,
+     "foli": 33
+    },
+    "cost": 76839300,
+    "costNoSky": 43143300,
+    "calls": 242,
+    "inst": {
+     "wall0": 2390,
+     "wall1": 7203,
+     "far": 0,
+     "emis": 1775,
+     "foli": 1445
+    },
+    "tris": 148379,
+    "visibleChunks": 408,
+    "fogInv": 0
+   },
+   "soloOrden": {
+    "frag": {
+     "sky": 35618,
+     "ground": 17684,
+     "wall0": 67324,
+     "wall1": 16851,
+     "far": 0,
+     "emis": 119,
+     "foli": 190
+    },
+    "cost": 38319670,
+    "costNoSky": 29058990,
+    "calls": 242,
+    "inst": {
+     "wall0": 2390,
+     "wall1": 7203,
+     "far": 0,
+     "emis": 1775,
+     "foli": 1445
+    },
+    "tris": 148379,
+    "visibleChunks": 408,
+    "fogInv": 0
+   },
+   "despues": {
+    "frag": {
+     "sky": 35618,
+     "ground": 17684,
+     "wall0": 64039,
+     "wall1": 16851,
+     "far": 3285,
+     "emis": 119,
+     "foli": 190
+    },
+    "cost": 37498420,
+    "costNoSky": 28237740,
+    "calls": 246,
+    "inst": {
+     "wall0": 2275,
+     "wall1": 7149,
+     "far": 50,
+     "emis": 1748,
+     "foli": 1445
+    },
+    "tris": 147544,
+    "visibleChunks": 415,
+    "fogInv": 0
+   }
+  },
+  {
+   "punto": "P3 14 m",
+   "fogMul": 1,
+   "antes": {
+    "frag": {
+     "sky": 129600,
+     "ground": 58560,
+     "wall0": 78999,
+     "wall1": 10430,
+     "far": 0,
+     "emis": 142,
+     "foli": 5
+    },
+    "cost": 77902870,
+    "costNoSky": 44206870,
+    "calls": 287,
+    "inst": {
+     "wall0": 2112,
+     "wall1": 9060,
+     "far": 0,
+     "emis": 2248,
+     "foli": 1127
+    },
+    "tris": 169711,
+    "visibleChunks": 406,
+    "fogInv": 0
+   },
+   "soloOrden": {
+    "frag": {
+     "sky": 21791,
+     "ground": 31529,
+     "wall0": 76225,
+     "wall1": 10430,
+     "far": 0,
+     "emis": 142,
+     "foli": 361
+    },
+    "cost": 40907590,
+    "costNoSky": 35241930,
+    "calls": 287,
+    "inst": {
+     "wall0": 2112,
+     "wall1": 9060,
+     "far": 0,
+     "emis": 2248,
+     "foli": 1127
+    },
+    "tris": 169711,
+    "visibleChunks": 406,
+    "fogInv": 0
+   },
+   "despues": {
+    "frag": {
+     "sky": 21791,
+     "ground": 31529,
+     "wall0": 75387,
+     "wall1": 10430,
+     "far": 838,
+     "emis": 142,
+     "foli": 361
+    },
+    "cost": 40698090,
+    "costNoSky": 35032430,
+    "calls": 293,
+    "inst": {
+     "wall0": 1997,
+     "wall1": 8993,
+     "far": 60,
+     "emis": 2225,
+     "foli": 1127
+    },
+    "tris": 168808,
+    "visibleChunks": 413,
+    "fogInv": 0
+   }
+  },
+  {
+   "punto": "P4 17 m calle elevada",
+   "fogMul": 1,
+   "antes": {
+    "frag": {
+     "sky": 129600,
+     "ground": 60960,
+     "wall0": 136689,
+     "wall1": 8408,
+     "far": 0,
+     "emis": 37,
+     "foli": 11
+    },
+    "cost": 96819250,
+    "costNoSky": 63123250,
+    "calls": 228,
+    "inst": {
+     "wall0": 1513,
+     "wall1": 7275,
+     "far": 0,
+     "emis": 1714,
+     "foli": 1871
+    },
+    "tris": 145114,
+    "visibleChunks": 396,
+    "fogInv": 0
+   },
+   "soloOrden": {
+    "frag": {
+     "sky": 23496,
+     "ground": 0,
+     "wall0": 134354,
+     "wall1": 8408,
+     "far": 0,
+     "emis": 37,
+     "foli": 54
+    },
+    "cost": 50200880,
+    "costNoSky": 44091920,
+    "calls": 228,
+    "inst": {
+     "wall0": 1513,
+     "wall1": 7275,
+     "far": 0,
+     "emis": 1714,
+     "foli": 1871
+    },
+    "tris": 145114,
+    "visibleChunks": 396,
+    "fogInv": 0
+   },
+   "despues": {
+    "frag": {
+     "sky": 23496,
+     "ground": 0,
+     "wall0": 130100,
+     "wall1": 8408,
+     "far": 4254,
+     "emis": 37,
+     "foli": 54
+    },
+    "cost": 49137380,
+    "costNoSky": 43028420,
+    "calls": 233,
+    "inst": {
+     "wall0": 1399,
+     "wall1": 7218,
+     "far": 40,
+     "emis": 1680,
+     "foli": 1871
+    },
+    "tris": 144326,
+    "visibleChunks": 403,
+    "fogInv": 0
+   }
+  },
+  {
+   "punto": "P5 85 m",
+   "fogMul": 1,
+   "antes": {
+    "frag": {
+     "sky": 129600,
+     "ground": 71772,
+     "wall0": 56725,
+     "wall1": 25528,
+     "far": 0,
+     "emis": 116,
+     "foli": 374
+    },
+    "cost": 76734220,
+    "costNoSky": 43038220,
+    "calls": 276,
+    "inst": {
+     "wall0": 2570,
+     "wall1": 8532,
+     "far": 0,
+     "emis": 2094,
+     "foli": 1553
+    },
+    "tris": 172157,
+    "visibleChunks": 412,
+    "fogInv": 0
+   },
+   "soloOrden": {
+    "frag": {
+     "sky": 40630,
+     "ground": 23579,
+     "wall0": 50017,
+     "wall1": 25529,
+     "far": 0,
+     "emis": 116,
+     "foli": 560
+    },
+    "cost": 37014430,
+    "costNoSky": 26450630,
+    "calls": 276,
+    "inst": {
+     "wall0": 2570,
+     "wall1": 8532,
+     "far": 0,
+     "emis": 2094,
+     "foli": 1553
+    },
+    "tris": 172157,
+    "visibleChunks": 412,
+    "fogInv": 0
+   },
+   "despues": {
+    "frag": {
+     "sky": 40630,
+     "ground": 23579,
+     "wall0": 43033,
+     "wall1": 25528,
+     "far": 6984,
+     "emis": 116,
+     "foli": 560
+    },
+    "cost": 35268300,
+    "costNoSky": 24704500,
+    "calls": 280,
+    "inst": {
+     "wall0": 2455,
+     "wall1": 8470,
+     "far": 50,
+     "emis": 2067,
+     "foli": 1553
+    },
+    "tris": 171219,
+    "visibleChunks": 419,
+    "fogInv": 0
+   }
+  },
+  {
+   "punto": "P1 0 m fachada",
+   "fogMul": 1.7,
+   "antes": {
+    "frag": {
+     "sky": 129600,
+     "ground": 62400,
+     "wall0": 73284,
+     "wall1": 2641,
+     "far": 0,
+     "emis": 24,
+     "foli": 0
+    },
+    "cost": 76210690,
+    "costNoSky": 42514690,
+    "calls": 236,
+    "inst": {
+     "wall0": 2385,
+     "wall1": 6717,
+     "far": 0,
+     "emis": 1792,
+     "foli": 1502
+    },
+    "tris": 145580,
+    "visibleChunks": 392,
+    "fogInv": 0
+   },
+   "soloOrden": {
+    "frag": {
+     "sky": 3797,
+     "ground": 52648,
+     "wall0": 72737,
+     "wall1": 2641,
+     "far": 0,
+     "emis": 24,
+     "foli": 397
+    },
+    "cost": 40437000,
+    "costNoSky": 39449780,
+    "calls": 236,
+    "inst": {
+     "wall0": 2385,
+     "wall1": 6717,
+     "far": 0,
+     "emis": 1792,
+     "foli": 1502
+    },
+    "tris": 145580,
+    "visibleChunks": 392,
+    "fogInv": 0
+   },
+   "despues": {
+    "frag": {
+     "sky": 3799,
+     "ground": 52648,
+     "wall0": 72735,
+     "wall1": 2641,
+     "far": 0,
+     "emis": 24,
+     "foli": 397
+    },
+    "cost": 40436880,
+    "costNoSky": 39449140,
+    "calls": 235,
+    "inst": {
+     "wall0": 2270,
+     "wall1": 6674,
+     "far": 14,
+     "emis": 1746,
+     "foli": 1502
+    },
+    "tris": 144128,
+    "visibleChunks": 395,
+    "fogInv": 4
+   }
+  },
+  {
+   "punto": "P2 31 m",
+   "fogMul": 1.7,
+   "antes": {
+    "frag": {
+     "sky": 129600,
+     "ground": 58010,
+     "wall0": 70970,
+     "wall1": 20110,
+     "far": 0,
+     "emis": 119,
+     "foli": 35
+    },
+    "cost": 76429230,
+    "costNoSky": 42733230,
+    "calls": 249,
+    "inst": {
+     "wall0": 2215,
+     "wall1": 7574,
+     "far": 0,
+     "emis": 1838,
+     "foli": 1514
+    },
+    "tris": 152315,
+    "visibleChunks": 406,
+    "fogInv": 0
+   },
+   "soloOrden": {
+    "frag": {
+     "sky": 35123,
+     "ground": 17679,
+     "wall0": 64621,
+     "wall1": 20110,
+     "far": 0,
+     "emis": 119,
+     "foli": 188
+    },
+    "cost": 37748000,
+    "costNoSky": 28616020,
+    "calls": 249,
+    "inst": {
+     "wall0": 2215,
+     "wall1": 7574,
+     "far": 0,
+     "emis": 1838,
+     "foli": 1514
+    },
+    "tris": 152315,
+    "visibleChunks": 406,
+    "fogInv": 0
+   },
+   "despues": {
+    "frag": {
+     "sky": 37524,
+     "ground": 17679,
+     "wall0": 61433,
+     "wall1": 20110,
+     "far": 550,
+     "emis": 118,
+     "foli": 188
+    },
+    "cost": 37390580,
+    "costNoSky": 27634340,
+    "calls": 251,
+    "inst": {
+     "wall0": 2100,
+     "wall1": 7520,
+     "far": 25,
+     "emis": 1801,
+     "foli": 1514
+    },
+    "tris": 151060,
+    "visibleChunks": 409,
+    "fogInv": 4
+   }
+  },
+  {
+   "punto": "P3 14 m",
+   "fogMul": 1.7,
+   "antes": {
+    "frag": {
+     "sky": 129600,
+     "ground": 58560,
+     "wall0": 78999,
+     "wall1": 10425,
+     "far": 0,
+     "emis": 142,
+     "foli": 9
+    },
+    "cost": 77902580,
+    "costNoSky": 44206580,
+    "calls": 276,
+    "inst": {
+     "wall0": 2112,
+     "wall1": 8674,
+     "far": 0,
+     "emis": 2173,
+     "foli": 1184
+    },
+    "tris": 164863,
+    "visibleChunks": 392,
+    "fogInv": 0
+   },
+   "soloOrden": {
+    "frag": {
+     "sky": 21791,
+     "ground": 31529,
+     "wall0": 76225,
+     "wall1": 10425,
+     "far": 0,
+     "emis": 142,
+     "foli": 365
+    },
+    "cost": 40907300,
+    "costNoSky": 35241640,
+    "calls": 276,
+    "inst": {
+     "wall0": 2112,
+     "wall1": 8674,
+     "far": 0,
+     "emis": 2173,
+     "foli": 1184
+    },
+    "tris": 164863,
+    "visibleChunks": 392,
+    "fogInv": 0
+   },
+   "despues": {
+    "frag": {
+     "sky": 21791,
+     "ground": 31529,
+     "wall0": 75387,
+     "wall1": 10425,
+     "far": 838,
+     "emis": 142,
+     "foli": 365
+    },
+    "cost": 40697800,
+    "costNoSky": 35032140,
+    "calls": 282,
+    "inst": {
+     "wall0": 1997,
+     "wall1": 8615,
+     "far": 60,
+     "emis": 2150,
+     "foli": 1184
+    },
+    "tris": 164056,
+    "visibleChunks": 398,
+    "fogInv": 1
+   }
+  },
+  {
+   "punto": "P4 17 m calle elevada",
+   "fogMul": 1.7,
+   "antes": {
+    "frag": {
+     "sky": 129600,
+     "ground": 60960,
+     "wall0": 136689,
+     "wall1": 8384,
+     "far": 0,
+     "emis": 37,
+     "foli": 11
+    },
+    "cost": 96816130,
+    "costNoSky": 63120130,
+    "calls": 198,
+    "inst": {
+     "wall0": 1513,
+     "wall1": 5965,
+     "far": 0,
+     "emis": 1514,
+     "foli": 1570
+    },
+    "tris": 123382,
+    "visibleChunks": 358,
+    "fogInv": 0
+   },
+   "soloOrden": {
+    "frag": {
+     "sky": 23496,
+     "ground": 7,
+     "wall0": 134354,
+     "wall1": 8384,
+     "far": 0,
+     "emis": 37,
+     "foli": 62
+    },
+    "cost": 50200580,
+    "costNoSky": 44091620,
+    "calls": 198,
+    "inst": {
+     "wall0": 1513,
+     "wall1": 5965,
+     "far": 0,
+     "emis": 1514,
+     "foli": 1570
+    },
+    "tris": 123382,
+    "visibleChunks": 358,
+    "fogInv": 0
+   },
+   "despues": {
+    "frag": {
+     "sky": 23496,
+     "ground": 7,
+     "wall0": 130100,
+     "wall1": 8384,
+     "far": 4254,
+     "emis": 37,
+     "foli": 62
+    },
+    "cost": 49137080,
+    "costNoSky": 43028120,
+    "calls": 202,
+    "inst": {
+     "wall0": 1399,
+     "wall1": 5915,
+     "far": 29,
+     "emis": 1480,
+     "foli": 1570
+    },
+    "tris": 122546,
+    "visibleChunks": 364,
+    "fogInv": 1
+   }
+  },
+  {
+   "punto": "P5 85 m",
+   "fogMul": 1.7,
+   "antes": {
+    "frag": {
+     "sky": 129600,
+     "ground": 71772,
+     "wall0": 56725,
+     "wall1": 26504,
+     "far": 0,
+     "emis": 117,
+     "foli": 367
+    },
+    "cost": 76860490,
+    "costNoSky": 43164490,
+    "calls": 272,
+    "inst": {
+     "wall0": 2570,
+     "wall1": 8342,
+     "far": 0,
+     "emis": 2065,
+     "foli": 1625
+    },
+    "tris": 170393,
+    "visibleChunks": 406,
+    "fogInv": 0
+   },
+   "soloOrden": {
+    "frag": {
+     "sky": 40050,
+     "ground": 23285,
+     "wall0": 50048,
+     "wall1": 26505,
+     "far": 0,
+     "emis": 117,
+     "foli": 553
+    },
+    "cost": 36911620,
+    "costNoSky": 26498620,
+    "calls": 272,
+    "inst": {
+     "wall0": 2570,
+     "wall1": 8342,
+     "far": 0,
+     "emis": 2065,
+     "foli": 1625
+    },
+    "tris": 170393,
+    "visibleChunks": 406,
+    "fogInv": 0
+   },
+   "despues": {
+    "frag": {
+     "sky": 44208,
+     "ground": 23285,
+     "wall0": 43033,
+     "wall1": 26504,
+     "far": 2412,
+     "emis": 114,
+     "foli": 553
+    },
+    "cost": 35916550,
+    "costNoSky": 24422470,
+    "calls": 274,
+    "inst": {
+     "wall0": 2455,
+     "wall1": 8280,
+     "far": 25,
+     "emis": 2028,
+     "foli": 1625
+    },
+    "tris": 169035,
+    "visibleChunks": 409,
+    "fogInv": 4
+   }
+  }
+ ]
+}

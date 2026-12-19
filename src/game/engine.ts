@@ -12,6 +12,8 @@ import { InputHub, CTX_FALL, CTX_RUN, CTX_WALL } from "./input";
 import { prefs } from "./prefs";
 import { TRAFFIC_UNIFORMS } from "./cityfx";
 import { clamp } from "./rng";
+import { OPT, DEBUG } from "./opt";
+import { DebugTools } from "./debug";
 
 export type Quality = QualityId;
 
@@ -317,7 +319,10 @@ export class Engine {
     // cielo
     const skyMat = makeSkyMaterial();
     this.sky = new THREE.Mesh(new THREE.SphereGeometry(100, 32, 16), skyMat);
-    this.sky.renderOrder = -1000; this.sky.frustumCulled = false;
+    // Orden de dibujo (opacos): ciudad cercana (0) → gigantes lejanos (1) → suelo (2) → cielo (3).
+    // Antes: cielo (-1000) y suelo (material.id menor) se sombreaban ENTEROS primero y los edificios los tapaban después.
+    // El cielo ya fuerza z = w (profundidad 1.0) y no escribe depth, así que al final solo pinta los píxeles que quedan libres.
+    this.sky.renderOrder = OPT.order ? 3 : -1000; this.sky.frustumCulled = false;
     this.scene.add(this.sky);
     this.skyProbe = new THREE.Mesh(new THREE.SphereGeometry(100, 32, 16), skyMat);
     this.skyScene.add(this.skyProbe);
@@ -327,9 +332,11 @@ export class Engine {
     const ground = new THREE.Mesh(new THREE.PlaneGeometry(9000, 9000), makeConcrete(tierId === "low", true));
     ground.rotation.x = -Math.PI / 2;
     ground.receiveShadow = true;
+    ground.renderOrder = OPT.order ? 2 : 0;
     this.scene.add(ground);
 
     // mundo (generación progresiva: cede el hilo cada ~9 ms y reporta progreso real)
+    if (DEBUG) World.keepBuilder = true; // el informe de estructuras invisibles necesita las listas de render previas a la poda
     this.world = new World(tierId === "low", q.shadow > 0);
     await this.world.build((f, l) => report?.(0.04 + f * 0.8, l));
     this.scene.add(this.world.group);
@@ -391,6 +398,7 @@ export class Engine {
     this.scene.matrixWorldAutoUpdate = false;
     report?.(1, "Listo");
     this.ttpMs = performance.now();
+    if (DEBUG) this.dbg = new DebugTools(this);
   }
 
   /** Dos frames de calentamiento (sombras, exposición automática, post) para que el primer frame visible sea el definitivo. */
@@ -827,7 +835,7 @@ export class Engine {
     this.pvm.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
     this.frustum.setFromProjectionMatrix(this.pvm);
     const wc = this.wcfg;
-    wc.view = this.cur.view; wc.mid = this.cur.mid; wc.detail = this.cur.detail; wc.cables = this.tier.cables; wc.night = this.envCur.night;
+    wc.view = this.cur.view; wc.mid = this.cur.mid; wc.detail = this.cur.detail; wc.cables = this.tier.cables; wc.night = this.envCur.night; wc.fogDen = this.fog.density;
     this.world.update(this.camera.position, this.frustum, wc, this.shadowFrame);
     if (this.world.fx) this.world.fx.traffic.geometry.setDrawRange(0, Math.floor(this.tier.traffic * 2800) & ~1);
 
@@ -836,7 +844,9 @@ export class Engine {
     this.updateHud(dt);
 
     this.perf.gpuBegin();
+    const od = this.dbg?.beginOverdraw() ?? false; // mapa de overdraw (solo ?debug=1): material aditivo constante en toda la escena
     this.post.render(this.scene, this.camera, dt, 1.2);
+    if (od) this.dbg!.endOverdraw();
     this.perf.gpuEnd();
 
     const info = this.renderer.info.render;
@@ -847,9 +857,23 @@ export class Engine {
     s.chunksVisible = this.world.stats.visible; s.chunksOccluded = this.world.stats.occluded; s.chunksTotal = this.world.stats.chunks;
     s.geoms = this.renderer.info.memory.geometries; s.textures = this.renderer.info.memory.textures; s.programs = this.renderer.info.programs?.length ?? 0;
     if (this.bench) this.benchTick(dt, info.calls, info.triangles);
+    this.dbg?.afterFrame(dt);
   }
   private inp: Inp = { f: 0, r: 0, sprint: false, jump: false, jumpPressed: false, crouch: false, crouchPressed: false, yaw: 0, pitch: 0 } as Inp;
-  private wcfg = { view: 1250, mid: 280, detail: 260, cables: true, night: 0 };
+  private wcfg = { view: 1250, mid: 280, detail: 260, cables: true, night: 0, fogDen: 0 };
+  dbg: DebugTools | null = null;
+  /** Acceso interno para el modo debug / herramientas de medida (no se usa en el juego normal). */
+  get internals() {
+    return {
+      renderer: this.renderer, scene: this.scene, camera: this.camera, world: this.world, player: this.player, post: this.post, sky: this.sky,
+      frame: (dt: number) => this.frame(dt), setEnv: (i: number) => this.setEnv(i), resetCamera: (yaw: number, pitch: number) => {
+        this.yaw = yaw; this.pitch = pitch; this.pivotY = 0; this.shake = 0; this.camDist = 4.2; this.fov = 58; this.roll = 0; this.dip = 0; this.bob = 0;
+        this.post.resetExposure(); this.shValid = false;
+      },
+      fog: this.fog, perf: this.perf, tierName: () => this.quality, view: () => this.cur.view,
+      stopLoop: () => { cancelAnimationFrame(this.raf); this.attract = false; this.locked = false; },
+    };
+  }
 
   private emitMovementDust(dt: number) {
     const p = this.player;

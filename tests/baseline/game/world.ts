@@ -1,0 +1,1194 @@
+import * as THREE from "three";
+import { mulberry32, hash2, vnoise, clamp } from "./rng";
+import { MAP_HALF, PITCH, BLOCKS, makeConcrete, makeFoliage, makeBeamMaterial, makeEmissive } from "./materials";
+import { withAtmos } from "./atmosphere";
+import { makeTraffic, makeSkyline, makeLampGlow } from "./cityfx";
+
+type RGB = [number, number, number];
+interface Inst { x: number; y: number; z: number; sx: number; sy: number; sz: number; r: number; g: number; b: number; st: number }
+interface BoxOpts { c?: RGB; st?: number; col?: boolean; em?: boolean; far?: boolean; det?: boolean }
+interface Rect { x0: number; x1: number; z0: number; z1: number; cx: number; cz: number; w: number; d: number }
+type Rng = () => number;
+
+const CH = 120; // tamaño de chunk de render (más fino = culling más ajustado)
+const NCH = 21;
+const CH_ORG = -MAP_HALF - 60;
+const CS = 24; // celda del hash de colisión
+const C_ORG = -1400;
+const C_N = Math.ceil(2800 / CS) + 1;
+const LH = 2.4; // altura de "nivel" (se puede subir con salto + trepa)
+
+const hwOf = (i: number) => (i % 4 === 0 ? 17 : 9);
+const lineC = (i: number) => (i - BLOCKS / 2) * PITCH;
+
+const PAL: RGB[] = [
+  [1.0, 0.98, 0.94], [0.86, 0.9, 0.96], [1.1, 0.99, 0.86], [0.72, 0.74, 0.77], [0.97, 0.87, 0.8], [1.12, 1.1, 1.06],
+];
+const CONTAINER: RGB[] = [
+  [1.15, 0.38, 0.26], [1.1, 0.75, 0.22], [0.25, 0.75, 0.8], [0.35, 0.47, 0.65], [0.75, 0.75, 0.7], [0.55, 0.16, 0.13],
+];
+const NEON: RGB[] = [[0.3, 2.8, 3.4], [3.6, 0.5, 1.4], [3.6, 1.8, 0.4], [0.6, 3.2, 1.2]];
+
+export interface Beacon {
+  pos: THREE.Vector3;
+  name: string;
+  found: boolean;
+  beam: THREE.Mesh;
+  mat: THREE.ShaderMaterial;
+}
+
+class Builder {
+  solid = new Map<number, Inst[]>();
+  emis = new Map<number, Inst[]>();
+  foli = new Map<number, Inst[]>();
+  det = new Map<number, Inst[]>();
+  lines = new Map<number, number[]>();
+  lamps: number[] = [];
+  cb: number[] = [];
+  static key(x: number, z: number, far?: boolean) {
+    if (far) return -1;
+    const ix = clamp(Math.floor((x - CH_ORG) / CH), 0, NCH - 1);
+    const iz = clamp(Math.floor((z - CH_ORG) / CH), 0, NCH - 1);
+    return iz * NCH + ix;
+  }
+  private push(map: Map<number, Inst[]>, key: number, i: Inst) {
+    let a = map.get(key);
+    if (!a) { a = []; map.set(key, a); }
+    a.push(i);
+  }
+  box(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, o: BoxOpts = {}) {
+    const sx = x1 - x0, sy = y1 - y0, sz = z1 - z0;
+    if (sx <= 0.001 || sy <= 0.001 || sz <= 0.001) return;
+    const c = o.c ?? [1, 1, 1];
+    const i: Inst = { x: (x0 + x1) / 2, y: (y0 + y1) / 2, z: (z0 + z1) / 2, sx, sy, sz, r: c[0], g: c[1], b: c[2], st: o.st ?? 0 };
+    const key = Builder.key(i.x, i.z, o.far);
+    this.push(o.em ? this.emis : o.det ? this.det : this.solid, key, i);
+    if (o.col !== false && !o.em && !o.far && !o.det) this.cb.push(x0, y0, z0, x1, y1, z1);
+  }
+  // caja por centro/tamaño
+  cbx(cx: number, cz: number, w: number, d: number, y0: number, y1: number, o: BoxOpts = {}) {
+    this.box(cx - w / 2, y0, cz - d / 2, cx + w / 2, y1, cz + d / 2, o);
+  }
+  seg(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) {
+    const key = Builder.key((x0 + x1) / 2, (z0 + z1) / 2);
+    let a = this.lines.get(key);
+    if (!a) { a = []; this.lines.set(key, a); }
+    a.push(x0, y0, z0, x1, y1, z1);
+  }
+  blob(x: number, y: number, z: number, sx: number, sy: number, sz: number, c: RGB) {
+    this.push(this.foli, Builder.key(x, z), { x, y, z, sx, sy, sz, r: c[0], g: c[1], b: c[2], st: 0 });
+  }
+}
+
+const tn = (c: RGB, rng: Rng, k = 0.07): RGB => [c[0] * (1 + (rng() - 0.5) * k * 2), c[1] * (1 + (rng() - 0.5) * k * 2), c[2] * (1 + (rng() - 0.5) * k * 2)];
+const pick = <T,>(a: T[], rng: Rng): T => a[Math.floor(rng() * a.length) % a.length];
+const rr = (rng: Rng, a: number, b: number) => a + (b - a) * rng();
+
+function tree(b: Builder, x: number, z: number, s: number, rng: Rng) {
+  b.cbx(x, z, 0.5 * s, 0.5 * s, 0, 2.6 * s, { c: [0.45, 0.33, 0.25], col: true });
+  const cols: RGB[] = [[0.12, 0.28, 0.12], [0.25, 0.34, 0.1], [0.14, 0.3, 0.26], [0.55, 0.42, 0.1], [0.4, 0.12, 0.08]];
+  const c = pick(cols, rng);
+  for (let k = 0; k < 3; k++) {
+    b.blob(x + (rng() - 0.5) * 1.6 * s, (2.6 + k * 0.9) * s, z + (rng() - 0.5) * 1.6 * s, (2.3 - k * 0.45) * s, (1.8 - k * 0.3) * s, (2.3 - k * 0.45) * s, tn(c, rng, 0.2));
+  }
+}
+
+function parkourStairs(b: Builder, x: number, z: number, dx: number, dz: number, count: number, run: number, width: number, tint: RGB, rng: Rng) {
+  for (let i = 1; i <= count; i++) {
+    const a0 = (i - 1) * run, a1 = i * run;
+    const px0 = dx !== 0 ? x + Math.min(a0 * dx, a1 * dx) : x - width / 2;
+    const px1 = dx !== 0 ? x + Math.max(a0 * dx, a1 * dx) : x + width / 2;
+    const pz0 = dz !== 0 ? z + Math.min(a0 * dz, a1 * dz) : z - width / 2;
+    const pz1 = dz !== 0 ? z + Math.max(a0 * dz, a1 * dz) : z + width / 2;
+    b.box(px0, 0, pz0, px1, LH * i, pz1, { c: tn(tint, rng, 0.05), st: 0 });
+  }
+}
+
+// escalera sólida (cuña) de peldaños de 0.5m: se sube corriendo
+function flight(b: Builder, x: number, z: number, dx: number, dz: number, n: number, rise: number, width: number, tint: RGB, rng: Rng, run = 1.0) {
+  for (let i = 0; i < n; i++) {
+    const a0 = i * run, a1 = (i + 1) * run + 0.01;
+    const px0 = dx !== 0 ? x + Math.min(a0 * dx, a1 * dx) : x - width / 2;
+    const px1 = dx !== 0 ? x + Math.max(a0 * dx, a1 * dx) : x + width / 2;
+    const pz0 = dz !== 0 ? z + Math.min(a0 * dz, a1 * dz) : z - width / 2;
+    const pz1 = dz !== 0 ? z + Math.max(a0 * dz, a1 * dz) : z + width / 2;
+    b.box(px0, 0, pz0, px1, (i + 1) * rise, pz1, { c: tn(tint, rng, 0.03), st: 0 });
+  }
+}
+
+// Escalera helicoidal colgada alrededor de un fuste: sube hasta la cima
+function spiralStairs(b: Builder, cx: number, cz: number, w: number, d: number, H: number, startSide: number, tint: RGB, rng: Rng) {
+  const sw = 3.8;
+  const a = w / 2 + sw / 2, bb = d / 2 + sw / 2;
+  const corners = [[-a, -bb], [a, -bb], [a, bb], [-a, bb]];
+  const n = Math.ceil(H / 0.5);
+  const rise = H / n;
+  let count = 0, top = 0, side = startSide;
+  const col = tn(tint, rng, 0.04);
+  while (count < n) {
+    const c0 = corners[side % 4], c1 = corners[(side + 1) % 4];
+    const lx = c1[0] - c0[0], lz = c1[1] - c0[1];
+    const len = Math.hypot(lx, lz);
+    const ux = lx / len, uz = lz / len;
+    const Ls = len - sw;
+    const ns = Math.max(1, Math.round(Ls / 1.0));
+    const sl = Ls / ns;
+    for (let i = 0; i < ns && count < n; i++) {
+      top = (count + 1) * rise;
+      count++;
+      const t = sw / 2 + (i + 0.5) * sl;
+      const px = cx + c0[0] + ux * t, pz = cz + c0[1] + uz * t;
+      const hx = Math.abs(ux) > 0.5 ? sl / 2 + 0.02 : sw / 2;
+      const hz = Math.abs(uz) > 0.5 ? sl / 2 + 0.02 : sw / 2;
+      b.box(px - hx, top - 1.0, pz - hz, px + hx, top, pz + hz, { c: col, st: 0 });
+    }
+    if (count < n) {
+      // descanso en la esquina + pilar de apoyo
+      const nc = corners[(side + 1) % 4];
+      const px = cx + nc[0], pz = cz + nc[1];
+      b.box(px - sw / 2, top - 1.0, pz - sw / 2, px + sw / 2, top, pz + sw / 2, { c: col, st: 0 });
+      const sx = Math.sign(nc[0]), sz = Math.sign(nc[1]);
+      b.box(px + sx * (sw / 2 - 1.4) - 0.7 + 0, 0, pz + sz * (sw / 2 - 1.4) - 0.7, px + sx * (sw / 2 - 1.4) + 0.7, top - 1.0, pz + sz * (sw / 2 - 1.4) + 0.7, { c: col, st: 0 });
+    }
+    side++;
+  }
+}
+
+function roofDetails(b: Builder, x0: number, z0: number, x1: number, z1: number, h: number, rng: Rng, tint: RGB, big: boolean) {
+  const w = x1 - x0, d = z1 - z0;
+  if (w < 6 || d < 6) return;
+  if (rng() < 0.38) {
+    const open = Math.floor(rng() * 4);
+    const t = 0.45, ph = 1.1, c = tn(tint, rng, 0.05);
+    if (open !== 0) b.box(x0, h, z0, x1, h + ph, z0 + t, { c });
+    if (open !== 1) b.box(x0, h, z1 - t, x1, h + ph, z1, { c });
+    if (open !== 2) b.box(x0, h, z0 + t, x0 + t, h + ph, z1 - t, { c });
+    if (open !== 3) b.box(x1 - t, h, z0 + t, x1, h + ph, z1 - t, { c });
+  }
+  if (rng() < 0.4 && w > 9 && d > 9) {
+    const sx = rng() < 0.5 ? x0 + 1.4 : x1 - 1.4 - 4.5;
+    const sz = rng() < 0.5 ? z0 + 1.4 : z1 - 1.4 - 4.5;
+    b.box(sx, h, sz, sx + 4.5, h + rr(rng, 2.8, 3.6), sz + 4.5, { c: tn(tint, rng, 0.08) });
+  }
+  const nAC = Math.floor(rng() * 3);
+  for (let i = 0; i < nAC; i++) {
+    const px = rr(rng, x0 + 2.5, x1 - 4.5), pz = rr(rng, z0 + 2.5, z1 - 4.5);
+    b.box(px, h, pz, px + 2.2, h + rr(rng, 1.0, 1.7), pz + 1.4, { c: [0.6, 0.62, 0.64], st: 0 });
+  }
+  if (big && rng() < 0.3) {
+    const px = rr(rng, x0 + 2, x1 - 2), pz = rr(rng, z0 + 2, z1 - 2);
+    const mh = rr(rng, 9, 18);
+    b.cbx(px, pz, 0.35, 0.35, h, h + mh, { c: [0.3, 0.3, 0.32], col: false });
+    b.cbx(px, pz, 0.7, 0.7, h + mh, h + mh + 0.7, { em: true, c: [5, 0.25, 0.12] });
+  }
+  if (rng() < 0.09) {
+    const n = pick(NEON, rng);
+    b.box(x0 - 0.1, h - 1.4, z1 + 0.04, x1 + 0.1, h - 1.0, z1 + 0.2, { em: true, c: n });
+  }
+}
+
+const GS = 6; // celda del mapa de alturas para oclusión
+const GO = -MAP_HALF - 120;
+interface Chunk {
+  cx: number; cz: number; far: boolean; sphere: THREE.Sphere;
+  solid: THREE.InstancedMesh | null; emis: THREE.InstancedMesh | null; foli: THREE.InstancedMesh | null; det: THREE.InstancedMesh | null; lines: THREE.LineSegments | null;
+  lod: number; occN: number; lastF: number; tall: boolean; gx0: number; gz0: number; gx1: number; gz1: number; shown: boolean;
+}
+
+export class World {
+  group = new THREE.Group();
+  beacons: Beacon[] = [];
+  signs: THREE.Mesh[] = [];
+  spawn = new THREE.Vector3(0, 0.01, 0);
+  spawnYaw = -Math.PI * 0.75;
+  // colisión
+  bx!: Float32Array;
+  nBoxes = 0;
+  private cells: number[][] = [];
+  private stamp!: Int32Array;
+  private stampId = 0;
+  private chunks: Chunk[] = [];
+  private shafts: { cx: number; cz: number; w: number; d: number; H: number }[] = [];
+  private terraces = new Map<string, { cells: { x0: number; x1: number; z0: number; z1: number; h: number }[][] }>();
+  private low: boolean;
+  shadows: boolean;
+
+  constructor(low: boolean, shadows: boolean) {
+    this.low = low;
+    this.shadows = shadows;
+  }
+
+  stats = { chunks: 0, visible: 0, occluded: 0, boxes: 0, detail: 0, instances: 0 };
+  fx!: { traffic: THREE.Points; skyline: THREE.InstancedMesh; glow: THREE.InstancedMesh | null };
+  private sliceT = 0;
+  private async slice(report?: (f: number, label: string) => void, f = 0, label = "") {
+    if (performance.now() - this.sliceT > 9) {
+      report?.(f, label);
+      await new Promise<void>((r) => setTimeout(r, 0));
+      this.sliceT = performance.now();
+    }
+  }
+
+  /** Generación determinista y PROGRESIVA: cede el hilo cada ~9 ms para que la UI/pantalla de carga siga viva. */
+  async build(report?: (f: number, label: string) => void) {
+    this.sliceT = performance.now();
+    const b = new Builder();
+    const rng0 = mulberry32(20241);
+    const types = this.planBlocks(rng0);
+    for (let bi = 0; bi < BLOCKS; bi++) {
+      for (let bj = 0; bj < BLOCKS; bj++) {
+        this.genBlock(b, bi, bj, types[bi][bj]);
+        await this.slice(report, ((bi * BLOCKS + bj) / (BLOCKS * BLOCKS)) * 0.55, "Vertiendo hormigón");
+      }
+    }
+    report?.(0.56, "Puentes y viaductos");
+    this.genBridges(b, rng0);
+    this.genRoads(b, mulberry32(777));
+    await this.slice(report, 0.6, "Calzadas");
+    this.genViaducts(b, mulberry32(4242));
+    this.genBoundary(b, mulberry32(99));
+    await this.slice(report, 0.64, "Rótulos");
+    this.genSigns(mulberry32(31337));
+    await this.slice(report, 0.68, "Detalle urbano");
+    this.genDetail(b);
+    await this.slice(report, 0.74, "Servicios urbanos");
+    this.genUtilities(b);
+    await this.slice(report, 0.8, "Mallas instanciadas");
+    this.createMeshes(b);
+    await this.slice(report, 0.88, "Colisión");
+    this.buildCollision(b.cb);
+    this.buildOcclusion(b.cb);
+    await this.slice(report, 0.94, "Ciudad lejana");
+    this.makeBeaconMeshes();
+    this.makeFarProps();
+    this.group.add(makeSkyline());
+    this.fx = { traffic: makeTraffic(), skyline: this.group.children[this.group.children.length - 1] as THREE.InstancedMesh, glow: null };
+    this.group.add(this.fx.traffic);
+    if (b.lamps.length) { this.fx.glow = makeLampGlow(new Float32Array(b.lamps)); this.group.add(this.fx.glow); }
+    this.stats.boxes = this.nBoxes;
+    report?.(1, "Listo");
+  }
+
+  // ----------------------------------------------------------------- planificación
+  private planBlocks(rng: Rng) {
+    const types: string[][] = [];
+    for (let i = 0; i < BLOCKS; i++) {
+      types[i] = [];
+      for (let j = 0; j < BLOCKS; j++) {
+        const d = Math.hypot(i + 0.5 - 12, j + 0.5 - 12) / 17;
+        const r = hash2(i, j, 77);
+        let t: string;
+        if (d < 0.38) t = r < 0.42 ? "tower" : r < 0.76 ? "terrace" : r < 0.9 ? "plaza" : "slab";
+        else if (d < 0.72) t = r < 0.14 ? "tower" : r < 0.62 ? "terrace" : r < 0.72 ? "plaza" : r < 0.82 ? "industrial" : r < 0.9 ? "garden" : "slab";
+        else t = r < 0.06 ? "tower" : r < 0.3 ? "terrace" : r < 0.55 ? "industrial" : r < 0.75 ? "garden" : r < 0.88 ? "plaza" : "slab";
+        types[i][j] = t;
+      }
+    }
+    // torres-mirador: la primera junto al inicio, el resto separadas
+    const chosen: [number, number][] = [[12, 12]];
+    const cand: [number, number][] = [];
+    for (let i = 1; i < BLOCKS - 1; i++) for (let j = 1; j < BLOCKS - 1; j++) cand.push([i, j]);
+    for (let i = cand.length - 1; i > 0; i--) {
+      const k = Math.floor(rng() * (i + 1));
+      [cand[i], cand[k]] = [cand[k], cand[i]];
+    }
+    for (const c of cand) {
+      if (chosen.length >= 12) break;
+      if (chosen.every((o) => Math.hypot(o[0] - c[0], o[1] - c[1]) * PITCH > 340)) chosen.push(c);
+    }
+    const names = [
+      "Corona del Sector Cero", "La Aguja", "Monolito Norte", "Torre Brasa", "El Faro Mudo", "Ojo de Hormigón",
+      "Cumbre Siete", "Atalaya Oxidada", "El Vigía", "Vértice Sur", "Torre del Eco", "Cima del Silencio",
+    ];
+    chosen.forEach((c, i) => {
+      types[c[0]][c[1]] = "beacon";
+      this.bcMap.set(`${c[0]},${c[1]}`, i);
+    });
+    this.beaconNames = names;
+    return types;
+  }
+  private beaconNames: string[] = [];
+  private bcMap = new Map<string, number>();
+
+  private rect(bi: number, bj: number): Rect {
+    const x0 = lineC(bi) + hwOf(bi) + 3.5, x1 = lineC(bi + 1) - hwOf(bi + 1) - 3.5;
+    const z0 = lineC(bj) + hwOf(bj) + 3.5, z1 = lineC(bj + 1) - hwOf(bj + 1) - 3.5;
+    return { x0, x1, z0, z1, cx: (x0 + x1) / 2, cz: (z0 + z1) / 2, w: x1 - x0, d: z1 - z0 };
+  }
+
+  private genBlock(b: Builder, bi: number, bj: number, type: string) {
+    const rng = mulberry32(Math.floor(hash2(bi, bj, 5) * 1e9));
+    const R = this.rect(bi, bj);
+    const tint = tn(pick(PAL, rng), rng, 0.04);
+    switch (type) {
+      case "terrace": this.terrace(b, R, rng, tint, bi, bj); break;
+      case "tower": this.tower(b, R, rng, tint, -1); break;
+      case "beacon": {
+        this.tower(b, R, rng, tint, this.bcMap.get(`${bi},${bj}`) ?? 0);
+        break;
+      }
+      case "plaza": this.quadrants(b, R, rng, tint, ["pillars", "walls", "zigg", "monolith", "garden", "walls", "pillars"]); break;
+      case "industrial": this.quadrants(b, R, rng, tint, ["containers", "containers", "warehouse", "pipes", "containers", "warehouse", "walls"]); break;
+      case "garden": this.quadrants(b, R, rng, tint, ["garden", "garden", "garden", "walls", "zigg"]); break;
+      case "slab": this.slab(b, R, rng, tint); break;
+    }
+  }
+
+  // ----------------------------------------------------------------- megaestructura en terrazas
+  private terrace(b: Builder, R: Rect, rng: Rng, tint: RGB, bi: number, bj: number) {
+    const n = 4;
+    const pw = R.w / n, pd = R.d / n;
+    const maxK = 5 + Math.floor(rng() * 8);
+    const k: number[][] = [];
+    const cells: { x0: number; x1: number; z0: number; z1: number; h: number }[][] = [];
+    for (let i = 0; i < n; i++) {
+      k[i] = []; cells[i] = [];
+      for (let j = 0; j < n; j++) {
+        const t = vnoise(bi * 7.3 + i * 0.55, bj * 7.3 + j * 0.55, 5) * 0.65 + vnoise(bi * 3.1 + i * 1.7, bj * 3.1 + j * 1.7, 9) * 0.35;
+        let v = 1 + Math.floor(t * maxK);
+        if (i > 0) v = clamp(v, k[i - 1][j] - 1, k[i - 1][j] + 1);
+        if (j > 0) v = clamp(v, k[i][j - 1] - 1, k[i][j - 1] + 1);
+        k[i][j] = Math.max(1, v);
+      }
+    }
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < n; j++) {
+        let x0 = R.x0 + i * pw + (i === 0 ? 0.2 : 1 + rng() * 1.6);
+        let x1 = R.x0 + (i + 1) * pw - (i === n - 1 ? 0.2 : 1 + rng() * 1.6);
+        let z0 = R.z0 + j * pd + (j === 0 ? 0.2 : 1 + rng() * 1.6);
+        let z1 = R.z0 + (j + 1) * pd - (j === n - 1 ? 0.2 : 1 + rng() * 1.6);
+        const h = k[i][j] * LH;
+        cells[i][j] = { x0, x1, z0, z1, h };
+        const style = pick([1, 1, 2, 2, 3, 0, 4, 3], rng);
+        const c = tn(tint, rng, 0.06);
+        const perimeter = i === 0 || j === 0 || i === n - 1 || j === n - 1;
+        if (k[i][j] >= 3 && perimeter && rng() < 0.35) {
+          b.box(x0, 0, z0, x1, h - 3.6, z1, { c, st: style });
+          const ox0 = i === 0 ? x0 - 1.5 : x0, ox1 = i === n - 1 ? x1 + 1.5 : x1;
+          const oz0 = j === 0 ? z0 - 1.5 : z0, oz1 = j === n - 1 ? z1 + 1.5 : z1;
+          b.box(ox0, h - 3.6, oz0, ox1, h, oz1, { c: tn(tint, rng, 0.06), st: pick([0, 3], rng) });
+          x0 = ox0; x1 = ox1; z0 = oz0; z1 = oz1;
+        } else {
+          b.box(x0, 0, z0, x1, h, z1, { c, st: style });
+        }
+        roofDetails(b, x0, z0, x1, z1, h, rng, tint, k[i][j] >= 5);
+      }
+    }
+    this.terraces.set(`${bi},${bj}`, { cells });
+  }
+
+  private genBridges(b: Builder, rng: Rng) {
+    const n = 4;
+    const bridge = (ax0: number, ax1: number, az0: number, az1: number, y: number, alongX: boolean) => {
+      const c: RGB = [0.5, 0.5, 0.52];
+      b.box(ax0, y - 1.0, az0, ax1, y, az1, { c, st: 0 });
+      const t = 0.4, ph = 0.9;
+      if (alongX) {
+        b.box(ax0, y, az0, ax1, y + ph, az0 + t, { c });
+        b.box(ax0, y, az1 - t, ax1, y + ph, az1, { c });
+      } else {
+        b.box(ax0, y, az0, ax0 + t, y + ph, az1, { c });
+        b.box(ax1 - t, y, az0, ax1, y + ph, az1, { c });
+      }
+      const len = alongX ? ax1 - ax0 : az1 - az0;
+      if (len > 30) {
+        const mx = (ax0 + ax1) / 2, mz = (az0 + az1) / 2;
+        b.cbx(mx, mz, 3.2, 3.2, 0, y - 1.0, { c: [0.45, 0.45, 0.47] });
+      }
+    };
+    for (let bi = 0; bi < BLOCKS; bi++) {
+      for (let bj = 0; bj < BLOCKS; bj++) {
+        const A = this.terraces.get(`${bi},${bj}`);
+        if (!A) continue;
+        const B1 = this.terraces.get(`${bi + 1},${bj}`);
+        if (B1 && rng() < 0.6) {
+          const j = Math.floor(rng() * n);
+          const ca = A.cells[n - 1][j], cb = B1.cells[0][j];
+          if (Math.abs(ca.h - cb.h) <= LH + 0.01 && Math.min(ca.h, cb.h) >= 4.8) {
+            const z0 = Math.max(ca.z0, cb.z0) + 1, z1 = Math.min(ca.z1, cb.z1) - 1;
+            if (z1 - z0 > 4) {
+              const mz = (z0 + z1) / 2, hw = Math.min(3, (z1 - z0) / 2);
+              bridge(ca.x1, cb.x0, mz - hw, mz + hw, Math.min(ca.h, cb.h), true);
+            }
+          }
+        }
+        const B2 = this.terraces.get(`${bi},${bj + 1}`);
+        if (B2 && rng() < 0.6) {
+          const i = Math.floor(rng() * n);
+          const ca = A.cells[i][n - 1], cb = B2.cells[i][0];
+          if (Math.abs(ca.h - cb.h) <= LH + 0.01 && Math.min(ca.h, cb.h) >= 4.8) {
+            const x0 = Math.max(ca.x0, cb.x0) + 1, x1 = Math.min(ca.x1, cb.x1) - 1;
+            if (x1 - x0 > 4) {
+              const mx = (x0 + x1) / 2, hw = Math.min(3, (x1 - x0) / 2);
+              bridge(mx - hw, mx + hw, ca.z1, cb.z0, Math.min(ca.h, cb.h), false);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ----------------------------------------------------------------- torres
+  private tower(b: Builder, R: Rect, rng: Rng, tint: RGB, beaconIdx: number) {
+    const isB = beaconIdx >= 0;
+    const w = isB ? rr(rng, 22, 28) : rr(rng, 18, 32);
+    const d = isB ? rr(rng, 22, 28) : rr(rng, 18, 32);
+    const H = isB ? rr(rng, 70, 125) : 60 + Math.pow(rng(), 1.5) * 170;
+    const ox = isB ? 0 : rr(rng, -4, 4), oz = isB ? 0 : rr(rng, -4, 4);
+    const cx = R.cx + ox, cz = R.cz + oz;
+    const sh = pick([1, 2, 3, 4, 1, 2], rng);
+    const c = tn(tint, rng, 0.05);
+    b.cbx(cx, cz, w, d, 0, H, { c, st: sh });
+    if (isB) {
+      spiralStairs(b, cx, cz, w, d, H, Math.floor(rng() * 4), tint, rng);
+      // corona del mirador
+      b.cbx(cx + w * 0.3, cz - d * 0.3, 5, 5, H, H + 3.4, { c: tn(tint, rng, 0.05) });
+      b.cbx(cx - w * 0.3, cz + d * 0.3, 0.5, 0.5, H, H + 22, { c: [0.3, 0.3, 0.32], col: false });
+      b.cbx(cx - w * 0.3, cz + d * 0.3, 0.9, 0.9, H + 22, H + 22.9, { em: true, c: [5, 0.25, 0.12] });
+      // torres satélite que se pueden alcanzar saltando desde la escalera
+      const corners: [number, number][] = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+      corners.forEach((cr, idx) => {
+        if (rng() < 0.65) {
+          const sw = rr(rng, 8, 11);
+          const px = cx + cr[0] * (w / 2 + 3.8 + 2.2 + sw / 2), pz = cz + cr[1] * (d / 2 + 3.8 + 2.2 + sw / 2);
+          if (Math.abs(px - R.cx) + sw / 2 < R.w / 2 && Math.abs(pz - R.cz) + sw / 2 < R.d / 2) {
+            const sH = rr(rng, 16, Math.min(60, H * 0.7)) + idx;
+            b.cbx(px, pz, sw, sw, 0, sH, { c: tn(tint, rng, 0.08), st: pick([1, 2, 3], rng) });
+            roofDetails(b, px - sw / 2, pz - sw / 2, px + sw / 2, pz + sw / 2, sH, rng, tint, false);
+          }
+        }
+      });
+      const bc = new THREE.Vector3(cx, H, cz);
+      this.beacons.push({ pos: bc, name: this.beaconNames[beaconIdx % this.beaconNames.length], found: false, beam: null as unknown as THREE.Mesh, mat: null as unknown as THREE.ShaderMaterial });
+      b.cbx(cx, cz, 2.2, 2.2, H, H + 0.6, { c: [0.25, 0.25, 0.27] });
+      b.cbx(cx, cz, 1.0, 1.0, H + 0.6, H + 0.9, { em: true, c: [0.4, 2.6, 3.0] });
+    } else {
+      // podio + voladizos + coronación
+      const podium = rng() < 0.8;
+      if (podium) {
+        b.box(R.x0 + 2, 0, R.z0 + 2, R.x1 - 2, LH * 3, R.z1 - 2, { c: tn(tint, rng, 0.05), st: 3 });
+        const side = Math.floor(rng() * 4);
+        const pz = R.cz + rr(rng, -14, 14);
+        // peldaños de parkour hacia el podio (desde fuera del bloque hacia dentro)
+        if (side < 2) parkourStairs(b, side === 0 ? R.x0 + 2 - 3 * 3.2 : R.x1 - 2 + 3 * 3.2, pz, side === 0 ? 1 : -1, 0, 3, 3.2, 8, tint, rng);
+      }
+      b.cbx(cx, cz, w + 9, d + 9, H * 0.58, H * 0.58 + 6, { c: tn(tint, rng, 0.05), st: 3 });
+      if (rng() < 0.6) b.cbx(cx, cz, w + 5, d + 5, H * 0.82, H * 0.82 + 3.5, { c: tn(tint, rng, 0.05), st: 0 });
+      b.cbx(cx, cz, w * 0.55, d * 0.55, H, H + 9, { c: tn(tint, rng, 0.05), st: 2 });
+      b.cbx(cx, cz, 0.6, 0.6, H + 9, H + 9 + rr(rng, 20, 40), { c: [0.3, 0.3, 0.32], col: false });
+      b.cbx(cx, cz, 1.0, 1.0, H + 40, H + 41, { em: true, c: [5, 0.25, 0.12] });
+      if (rng() < 0.5) {
+        const sx = cx + (rng() < 0.5 ? -1 : 1) * (w / 2 + 12);
+        const sz2 = cz + (rng() < 0.5 ? -1 : 1) * (d / 2 + 6);
+        if (Math.abs(sx - R.cx) < R.w / 2 - 5 && Math.abs(sz2 - R.cz) < R.d / 2 - 5) {
+          const sH = rr(rng, 30, H * 0.6);
+          b.cbx(sx, sz2, 9, 9, 0, sH, { c: tn(tint, rng, 0.08), st: pick([1, 2], rng) });
+        }
+      }
+      if (H > 90) this.shafts.push({ cx, cz, w, d, H });
+    }
+  }
+
+  // ----------------------------------------------------------------- losa sobre pilotis
+  private slab(b: Builder, R: Rect, rng: Rng, tint: RGB) {
+    const alongX = rng() < 0.5;
+    const L = (alongX ? R.w : R.d) - 14;
+    const W = 15;
+    const y0 = 7.2, y1 = LH * 7;
+    const c = tn(tint, rng, 0.05);
+    const sx = alongX ? L : W, sz = alongX ? W : L;
+    const cx = R.cx, cz = R.cz;
+    b.cbx(cx, cz, sx, sz, y0, y1, { c, st: pick([2, 3], rng) });
+    const m = Math.floor(L / 10);
+    for (let i = 0; i <= m; i++) {
+      const t = -L / 2 + 1.2 + (i * (L - 2.4)) / m;
+      for (const s of [-1, 1]) {
+        const px = alongX ? cx + t : cx + s * (W / 2 - 1.5);
+        const pz = alongX ? cz + s * (W / 2 - 1.5) : cz + t;
+        b.cbx(px, pz, 2.4, 2.4, 0, y0, { c: tn(tint, rng, 0.04), st: 0 });
+      }
+    }
+    roofDetails(b, cx - sx / 2, cz - sz / 2, cx + sx / 2, cz + sz / 2, y1, rng, tint, true);
+    // peldaños de parkour paralelos a la losa, con salto final hacia la azotea
+    const side = rng() < 0.5 ? -1 : 1;
+    if (alongX) parkourStairs(b, cx - L / 2 + 2, cz + side * (W / 2 + 2.4 + 3.5), 1, 0, 7, 4.5, 7, tint, rng);
+    else parkourStairs(b, cx + side * (W / 2 + 2.4 + 3.5), cz - L / 2 + 2, 0, 1, 7, 4.5, 7, tint, rng);
+    // pasarela entre el último escalón y la losa (hueco de 2.4m: hay que saltar)
+  }
+
+  // ----------------------------------------------------------------- cuadrantes (plazas, industria, jardines)
+  private quadrants(b: Builder, R: Rect, rng: Rng, tint: RGB, feats: string[]) {
+    const hw = R.w / 2, hd = R.d / 2;
+    for (let qi = 0; qi < 2; qi++) {
+      for (let qj = 0; qj < 2; qj++) {
+        const Q: Rect = {
+          x0: R.x0 + qi * hw + 1.2, x1: R.x0 + (qi + 1) * hw - 1.2,
+          z0: R.z0 + qj * hd + 1.2, z1: R.z0 + (qj + 1) * hd - 1.2,
+          cx: 0, cz: 0, w: 0, d: 0,
+        };
+        Q.cx = (Q.x0 + Q.x1) / 2; Q.cz = (Q.z0 + Q.z1) / 2; Q.w = Q.x1 - Q.x0; Q.d = Q.z1 - Q.z0;
+        this.feature(b, Q, rng, tint, pick(feats, rng));
+      }
+    }
+  }
+
+  private feature(b: Builder, Q: Rect, rng: Rng, tint: RGB, f: string) {
+    switch (f) {
+      case "pillars": {
+        const sp = rr(rng, 7, 9.5);
+        const nx = Math.floor(Q.w / sp), nz = Math.floor(Q.d / sp);
+        const hs: number[][] = [];
+        for (let i = 0; i < nx; i++) {
+          hs[i] = [];
+          for (let j = 0; j < nz; j++) {
+            const px = Q.x0 + sp * (i + 0.5) + (Q.w - nx * sp) / 2, pz = Q.z0 + sp * (j + 0.5) + (Q.d - nz * sp) / 2;
+            const h = rr(rng, 8, 20);
+            hs[i][j] = h;
+            b.cbx(px, pz, 1.8, 1.8, 0, h, { c: tn(tint, rng, 0.06), st: 0 });
+            if (i > 0 && rng() < 0.35) {
+              const ph = Math.min(hs[i - 1][j], h);
+              const ppx = Q.x0 + sp * (i - 0.5) + (Q.w - nx * sp) / 2;
+              b.box(ppx, ph - 1.3, pz - 0.7, px, ph, pz + 0.7, { c: tn(tint, rng, 0.05), st: 0 });
+            }
+          }
+        }
+        break;
+      }
+      case "walls": {
+        const alongX = rng() < 0.5;
+        const rows = Math.floor((alongX ? Q.d : Q.w) / 6.5);
+        for (let r = 0; r < rows; r++) {
+          const pos = (alongX ? Q.z0 : Q.x0) + 3 + r * 6.5;
+          const len = rr(rng, 9, (alongX ? Q.w : Q.d) * 0.9);
+          const start = (alongX ? Q.x0 : Q.z0) + rng() * ((alongX ? Q.w : Q.d) - len);
+          const h = pick([1.0, 1.3, 1.6, 2.0, 2.4, 3.0, 3.6], rng);
+          const c = tn(tint, rng, 0.06);
+          if (alongX) b.box(start, 0, pos - 0.4, start + len, h, pos + 0.4, { c, st: 0 });
+          else b.box(pos - 0.4, 0, start, pos + 0.4, h, start + len, { c, st: 0 });
+        }
+        break;
+      }
+      case "zigg": {
+        const half = Math.min(Q.w, Q.d) / 2 - 0.5;
+        for (let s = 0; s < 8; s++) {
+          const hs = half - s * 1.8;
+          if (hs < 2) break;
+          b.cbx(Q.cx, Q.cz, hs * 2, hs * 2, 0, (s + 1) * 0.5, { c: tn(tint, rng, 0.03), st: 0 });
+        }
+        b.cbx(Q.cx, Q.cz, 3, 3, 4, 11, { c: tn(tint, rng, 0.04), st: 0 });
+        b.cbx(Q.cx, Q.cz, 0.5, 0.5, 11, 14, { em: true, c: pick(NEON, rng) });
+        break;
+      }
+      case "monolith": {
+        const alongX = rng() < 0.5;
+        const L = 13, T = 3.2, H = rr(rng, 22, 38);
+        const sx = alongX ? L : T, sz = alongX ? T : L;
+        b.cbx(Q.cx, Q.cz, sx + 6, sz + 6, 0, 0.5, { c: tn(tint, rng, 0.03), st: 0 });
+        b.cbx(Q.cx, Q.cz, sx + 3, sz + 3, 0.5, 1.0, { c: tn(tint, rng, 0.03), st: 0 });
+        b.cbx(Q.cx, Q.cz, sx, sz, 1.0, 1.0 + H, { c: [0.8, 0.8, 0.82], st: 0 });
+        const n = pick(NEON, rng);
+        if (alongX) {
+          b.box(Q.cx - 0.3, 5, Q.cz + T / 2, Q.cx + 0.3, 1 + H * 0.85, Q.cz + T / 2 + 0.2, { em: true, c: n });
+          b.box(Q.cx - 0.3, 5, Q.cz - T / 2 - 0.2, Q.cx + 0.3, 1 + H * 0.85, Q.cz - T / 2, { em: true, c: n });
+        } else {
+          b.box(Q.cx + T / 2, 5, Q.cz - 0.3, Q.cx + T / 2 + 0.2, 1 + H * 0.85, Q.cz + 0.3, { em: true, c: n });
+          b.box(Q.cx - T / 2 - 0.2, 5, Q.cz - 0.3, Q.cx - T / 2, 1 + H * 0.85, Q.cz + 0.3, { em: true, c: n });
+        }
+        for (let i = 0; i < 3; i++) tree(b, Q.x0 + 3 + rng() * (Q.w - 6), Q.z0 + 3 + rng() * (Q.d - 6), 1, rng);
+        break;
+      }
+      case "containers": {
+        const alongX = rng() < 0.5;
+        const rowsN = Math.floor((alongX ? Q.d : Q.w) / 5.6);
+        for (let r = 0; r < rowsN; r++) {
+          const pos = (alongX ? Q.z0 : Q.x0) + 2.8 + r * 5.6;
+          const cols = Math.floor((alongX ? Q.w : Q.d) / 12.4);
+          for (let cI = 0; cI < cols; cI++) {
+            if (rng() < 0.18) continue;
+            const along = (alongX ? Q.x0 : Q.z0) + 6.2 + cI * 12.4;
+            const stack = 1 + Math.floor(rng() * rng() * 3.4);
+            const col = pick(CONTAINER, rng);
+            for (let s = 0; s < stack; s++) {
+              const cc = tn(col, rng, 0.1);
+              if (alongX) b.cbx(along, pos, 12, 2.4, s * 2.6, (s + 1) * 2.6, { c: cc, st: 5 });
+              else b.cbx(pos, along, 2.4, 12, s * 2.6, (s + 1) * 2.6, { c: cc, st: 5 });
+            }
+          }
+        }
+        break;
+      }
+      case "warehouse": {
+        const w = Math.min(Q.w - 2, rr(rng, 20, 30)), d = Math.min(Q.d - 2, rr(rng, 18, 26)), h = rr(rng, 9, 14);
+        b.cbx(Q.cx, Q.cz, w, d, 0, h, { c: tn(tint, rng, 0.08), st: pick([0, 3, 2], rng) });
+        for (let i = 0; i < 4; i++) b.cbx(Q.cx - w / 2 + 3 + i * ((w - 6) / 3), Q.cz, 2.0, 1.6, h, h + rr(rng, 1.8, 3.4), { c: [0.55, 0.57, 0.6] });
+        const sx = Q.cx + w / 2 + 0.2;
+        parkourStairs(b, sx, Q.cz - d / 2 + 4, 1, 0, Math.min(4, Math.floor((Q.x1 - sx) / 4.5)), 4.5, 6, tint, rng);
+        break;
+      }
+      case "pipes": {
+        const alongX = rng() < 0.5;
+        const len = alongX ? Q.w - 2 : Q.d - 2;
+        const lanes = 3;
+        for (let l = 0; l < lanes; l++) {
+          const off = (l - 1) * 8;
+          const px = alongX ? Q.cx : Q.cx + off, pz = alongX ? Q.cz + off : Q.cz;
+          const m = Math.floor(len / 8);
+          for (let i = 0; i <= m; i++) {
+            const t = -len / 2 + (i * len) / m;
+            b.cbx(alongX ? px + t : px - 1.2, alongX ? pz - 1.2 : pz + t, 1, 1, 0, 6.5, { c: [0.45, 0.45, 0.47] });
+            b.cbx(alongX ? px + t : px + 1.2, alongX ? pz + 1.2 : pz + t, 1, 1, 0, 6.5, { c: [0.45, 0.45, 0.47] });
+          }
+          const cc: RGB[] = [[0.9, 0.5, 0.2], [0.6, 0.62, 0.65], [0.3, 0.6, 0.7]];
+          for (let p = 0; p < 3; p++) {
+            const o2 = (p - 1) * 0.95;
+            if (alongX) b.cbx(px, pz + o2, len, 0.8, 6.5, 7.3, { c: cc[p], st: 5 });
+            else b.cbx(px + o2, pz, 0.8, len, 6.5, 7.3, { c: cc[p], st: 5 });
+          }
+        }
+        break;
+      }
+      case "garden":
+      default: {
+        const n = 8 + Math.floor(rng() * 8);
+        for (let i = 0; i < n; i++) tree(b, Q.x0 + 2 + rng() * (Q.w - 4), Q.z0 + 2 + rng() * (Q.d - 4), rr(rng, 0.9, 1.8), rng);
+        for (let i = 0; i < 3; i++) {
+          const px = Q.x0 + 4 + rng() * (Q.w - 8), pz = Q.z0 + 4 + rng() * (Q.d - 8);
+          const h = rr(rng, 0.5, 4);
+          const alongX = rng() < 0.5;
+          b.cbx(px, pz, alongX ? rr(rng, 4, 9) : 0.8, alongX ? 0.8 : rr(rng, 4, 9), 0, h, { c: tn(tint, rng, 0.06), st: 0 });
+        }
+        break;
+      }
+    }
+  }
+
+  // ----------------------------------------------------------------- calles: coches y farolas
+  private genRoads(b: Builder, rng: Rng) {
+    const carCols: RGB[] = [[0.35, 0.12, 0.1], [0.55, 0.5, 0.4], [0.25, 0.3, 0.36], [0.2, 0.2, 0.2], [0.5, 0.36, 0.14], [0.6, 0.6, 0.6]];
+    for (const axisZ of [true, false]) {
+      for (let li = 0; li <= BLOCKS; li++) {
+        const c = lineC(li), hw = hwOf(li);
+        const viaduct = (axisZ && li === 16) || (!axisZ && li === 8);
+        for (let k = 0; k < BLOCKS; k++) {
+          const t0 = lineC(k) + hwOf(k) + 3, t1 = lineC(k + 1) - hwOf(k + 1) - 3;
+          const nCars = Math.floor(rng() * 3.2);
+          for (let n = 0; n < nCars; n++) {
+            const lat = (rng() < 0.5 ? -1 : 1) * rr(rng, 3.2, hw - 2.4);
+            if (viaduct && Math.abs(lat) < 8.5) continue;
+            const t = rr(rng, t0 + 4, t1 - 4);
+            const truck = rng() < 0.15;
+            const L = truck ? 10 : 4.6, W = truck ? 2.6 : 1.9, Hh = truck ? 3.2 : 0.8;
+            const col = tn(pick(carCols, rng), rng, 0.1);
+            const px = axisZ ? c + lat : t, pz = axisZ ? t : c + lat;
+            const bw = axisZ ? W : L, bd = axisZ ? L : W;
+            b.cbx(px, pz, bw, bd, 0.3, 0.3 + Hh + (truck ? 0 : 0.0), { c: col, st: 5 });
+            if (!truck) b.cbx(px, pz, axisZ ? 1.6 : 2.4, axisZ ? 2.4 : 1.6, 1.1, 1.65, { c: [col[0] * 0.5, col[1] * 0.5, col[2] * 0.5], st: 0 });
+          }
+          // farolas
+          for (let t = t0 + 6 + ((k * 7 + li * 3) % 5) * 5; t < t1 - 4; t += 48) {
+            for (const s of [-1, 1]) {
+              const lat = s * (hw + 1.4);
+              const px = axisZ ? c + lat : t, pz = axisZ ? t : c + lat;
+              b.cbx(px, pz, 0.28, 0.28, 0, 9, { c: [0.22, 0.22, 0.24], col: false });
+              const hx = axisZ ? px - s * 0.9 : px, hz = axisZ ? pz : pz - s * 0.9;
+              b.cbx(hx, hz, axisZ ? 1.9 : 0.55, axisZ ? 0.55 : 1.9, 8.9, 9.15, { em: true, c: [3.4, 2.0, 0.85] });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ----------------------------------------------------------------- viaductos elevados
+  private genViaducts(b: Builder, rng: Rng) {
+    const defs: { axisX: boolean; li: number; y: number }[] = [
+      { axisX: true, li: 8, y: 12 },
+      { axisX: false, li: 16, y: 18 },
+    ];
+    const col: RGB = [0.62, 0.62, 0.64];
+    for (const v of defs) {
+      const c = lineC(v.li);
+      const segs = Math.floor((MAP_HALF * 2) / 48);
+      for (let s = 0; s < segs; s++) {
+        const t0 = -MAP_HALF + s * 48, t1 = t0 + 48, tm = (t0 + t1) / 2;
+        const flightHere = s % 6 === 3;
+        const hwv = 6;
+        const slab = (a: number, bb: number, l0: number, l1: number, y0: number, y1: number, cc: RGB, st = 0) => {
+          if (v.axisX) b.box(l0, y0, c + a, l1, y1, c + bb, { c: cc, st });
+          else b.box(c + a, y0, l0, c + bb, y1, l1, { c: cc, st });
+        };
+        slab(-hwv, hwv, t0, t1 + 0.01, v.y - 1.6, v.y, col, 0);
+        // parapetos
+        if (!flightHere) slab(-hwv, -hwv + 0.5, t0, t1, v.y, v.y + 1.1, col);
+        slab(hwv - 0.5, hwv, t0, t1, v.y, v.y + 1.1, col);
+        // pilares
+        slab(-2, 2, tm - 1.5, tm + 1.5, 0, v.y - 1.6, [0.55, 0.55, 0.57]);
+        // luz rítmica bajo el borde
+        slab(-0.2, 0.2, tm - 6, tm + 6, v.y - 1.75, v.y - 1.6, [0.3, 1.8, 2.4], 0);
+        if (flightHere) {
+          const n = Math.round(v.y / 0.5);
+          const dir = s % 2 === 0 ? 1 : -1;
+          const start = dir === 1 ? t0 + 4 : t1 - 4;
+          if (v.axisX) flight(b, start, c + hwv + 2.2, dir, 0, n, v.y / n, 4, col, rng);
+          else flight(b, c + hwv + 2.2, start, 0, dir, n, v.y / n, 4, col, rng);
+        }
+      }
+      // marcas emisivas a lo largo del borde
+      for (let t = -MAP_HALF; t < MAP_HALF; t += 12) {
+        const a = v.axisX ? [t, c - 5.9] : [c - 5.9, t];
+        b.box(a[0], v.y, a[1], a[0] + (v.axisX ? 2 : 0.15), v.y + 0.15, a[1] + (v.axisX ? 0.15 : 2), { em: true, c: [3, 1.8, 0.6] });
+      }
+    }
+  }
+
+  // ----------------------------------------------------------------- muro perimetral + telón de fondo lejano
+  private genBoundary(b: Builder, rng: Rng) {
+    const E = MAP_HALF + 6, T = 30, H = 95;
+    const c: RGB = [0.55, 0.55, 0.57];
+    const seg = 96;
+    for (let t = -E - T; t < E + T; t += seg) {
+      const t1 = Math.min(t + seg, E + T);
+      b.box(t, 0, E, t1, H, E + T, { c, st: 0 });
+      b.box(t, 0, -E - T, t1, H, -E, { c, st: 0 });
+      b.box(E, 0, t, E + T, H, t1, { c, st: 0 });
+      b.box(-E - T, 0, t, -E, H, t1, { c, st: 0 });
+      // franja de luz roja
+      b.box(t, H - 6, E - 0.1, t1, H - 5, E, { em: true, c: [3.2, 0.25, 0.12] });
+      b.box(t, H - 6, -E, t1, H - 5, -E + 0.1, { em: true, c: [3.2, 0.25, 0.12] });
+      b.box(E - 0.1, H - 6, t, E, H - 5, t1, { em: true, c: [3.2, 0.25, 0.12] });
+      b.box(-E, H - 6, t, -E + 0.1, H - 5, t1, { em: true, c: [3.2, 0.25, 0.12] });
+    }
+    // gigantes lejanos
+    for (let i = 0; i < 46; i++) {
+      const ang = rng() * Math.PI * 2;
+      const r = rr(rng, 1450, 2700);
+      const w = rr(rng, 50, 190), d = rr(rng, 40, 150), h = rr(rng, 160, 560);
+      const x = Math.cos(ang) * r, z = Math.sin(ang) * r;
+      const cc: RGB = tn(pick(PAL, rng), rng, 0.08);
+      b.cbx(x, z, w, d, 0, h, { c: cc, st: pick([1, 2, 3], rng), far: true });
+      if (rng() < 0.6) b.cbx(x, z, w * 1.4, d * 1.4, h * 0.6, h * 0.6 + 14, { c: cc, st: 0, far: true });
+      b.cbx(x, z, 1.2, 1.2, h, h + 30, { c: [0.3, 0.3, 0.32], far: true });
+      b.cbx(x, z, 3, 3, h + 30, h + 33, { em: true, c: [6, 0.3, 0.15], far: true });
+    }
+  }
+
+  private genSigns(rng: Rng) {
+    const texts = ["OBEDECE", "CONCRETO ES PAZ", "SECTOR 07 · VIGILADO", "NO MIRES ARRIBA", "TODO ESTÁ BIEN", "ORDEN · SILENCIO · LUZ"];
+    const accents = ["#ff3a2a", "#ffb02a", "#36e0ff", "#ff3a8a", "#5dff9a", "#ff7a2a"];
+    const mats = texts.map((t, i) => {
+      const cv = document.createElement("canvas");
+      cv.width = 1024; cv.height = 512;
+      const g = cv.getContext("2d")!;
+      g.fillStyle = "#07090c"; g.fillRect(0, 0, 1024, 512);
+      g.strokeStyle = accents[i]; g.lineWidth = 14; g.strokeRect(18, 18, 988, 476);
+      g.fillStyle = accents[i];
+      g.textAlign = "center"; g.textBaseline = "middle";
+      let fs = 150;
+      g.font = `900 ${fs}px Impact, 'Arial Black', sans-serif`;
+      while (g.measureText(t).width > 900 && fs > 40) { fs -= 6; g.font = `900 ${fs}px Impact, 'Arial Black', sans-serif`; }
+      g.shadowColor = accents[i]; g.shadowBlur = 30;
+      g.fillText(t, 512, 220);
+      g.shadowBlur = 0;
+      g.font = "600 44px monospace";
+      g.globalAlpha = 0.8;
+      g.fillText("— MINISTERIO DE LA CIUDAD —", 512, 400);
+      g.globalAlpha = 0.12;
+      for (let y = 0; y < 512; y += 4) { g.fillStyle = "#000"; g.fillRect(0, y, 1024, 2); }
+      const tex = new THREE.CanvasTexture(cv);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = 4;
+      return new THREE.MeshBasicMaterial({ map: tex, toneMapped: false });
+    });
+    const geo = new THREE.PlaneGeometry(26, 13);
+    const list = [...this.shafts];
+    for (let i = list.length - 1; i > 0; i--) { const k = Math.floor(rng() * (i + 1)); [list[i], list[k]] = [list[k], list[i]]; }
+    list.slice(0, 22).forEach((s, i) => {
+      const face = Math.floor(rng() * 4);
+      const m = new THREE.Mesh(geo, mats[i % mats.length]);
+      const y = s.H * rr(rng, 0.35, 0.7);
+      const off = 0.25;
+      if (face === 0) { m.position.set(s.cx, y, s.cz + s.d / 2 + off); }
+      else if (face === 1) { m.position.set(s.cx, y, s.cz - s.d / 2 - off); m.rotation.y = Math.PI; }
+      else if (face === 2) { m.position.set(s.cx + s.w / 2 + off, y, s.cz); m.rotation.y = Math.PI / 2; }
+      else { m.position.set(s.cx - s.w / 2 - off, y, s.cz); m.rotation.y = -Math.PI / 2; }
+      m.matrixAutoUpdate = false;
+      m.updateMatrix();
+      this.signs.push(m);
+      this.group.add(m);
+    });
+  }
+
+  // ----------------------------------------------------------------- detalle cercano (instanciado, sin colisión)
+  private genDetail(b: Builder) {
+    const cb = b.cb, n = cb.length / 6;
+    const H = (i: number, k: number) => hash2(i, k, 9091);
+    const GREY: RGB = [0.62, 0.64, 0.66], DARK: RGB = [0.2, 0.21, 0.23], RUST: RGB = [0.55, 0.28, 0.16], WHITE: RGB = [0.85, 0.85, 0.82];
+    const D = { det: true } as const;
+    for (let i = 0; i < n; i++) {
+      const o = i * 6;
+      const x0 = cb[o], y0 = cb[o + 1], z0 = cb[o + 2], x1 = cb[o + 3], y1 = cb[o + 4], z1 = cb[o + 5];
+      const sx = x1 - x0, sz = z1 - z0, sy = y1 - y0, top = y1;
+      if (y0 > 0.5 || top < 7 || sx < 5 || sz < 5) continue;
+      if (sx >= 6 && sz >= 6) {
+        if (H(i, 0) < 0.6) {
+          const k = 1 + ((H(i, 1) * 3) | 0);
+          for (let j = 0; j < k; j++) {
+            const px = x0 + 1.2 + (sx - 4.4) * H(i, 2 + j), pz = z0 + 1.2 + (sz - 3.6) * H(i, 6 + j), hh = 0.9 + 0.7 * H(i, 10 + j);
+            b.box(px, top, pz, px + 2.0, top + hh, pz + 1.2, { c: GREY, ...D });
+            b.box(px + 0.35, top + hh, pz + 0.2, px + 1.65, top + hh + 0.08, pz + 1.0, { c: DARK, ...D });
+          }
+        }
+        if (H(i, 14) < 0.3) {
+          const pz = z0 + 0.8 + (sz - 1.6) * H(i, 15);
+          b.box(x0 + 0.8, top + 0.5, pz, x1 - 0.8, top + 0.7, pz + 0.2, { c: RUST, ...D });
+          for (let x = x0 + 1; x < x1 - 1; x += 4.5) b.box(x, top, pz, x + 0.15, top + 0.5, pz + 0.2, { c: DARK, ...D });
+        }
+        if (H(i, 16) < 0.2) {
+          const px = x0 + 1 + (sx - 2) * H(i, 17), pz = z0 + 1 + (sz - 2) * H(i, 18), hg = 6 + 10 * H(i, 19);
+          b.box(px, top, pz, px + 0.14, top + hg, pz + 0.14, { c: DARK, ...D });
+          for (let k = 1; k <= 3; k++) b.box(px - 0.7, top + hg * (0.3 + 0.2 * k), pz + 0.04, px + 0.84, top + hg * (0.3 + 0.2 * k) + 0.05, pz + 0.1, { c: DARK, ...D });
+          b.box(px - 0.03, top + hg, pz - 0.03, px + 0.17, top + hg + 0.2, pz + 0.17, { em: true, c: [5, 0.2, 0.1] });
+        }
+        if (H(i, 21) < 0.12 && sx > 9 && sz > 9) {
+          const px = x0 + 2 + (sx - 6) * H(i, 22), pz = z0 + 2 + (sz - 6) * H(i, 23);
+          for (const [lx, lz] of [[0, 0], [2.4, 0], [0, 2.4], [2.4, 2.4]]) b.box(px + lx, top, pz + lz, px + lx + 0.2, top + 1.4, pz + lz + 0.2, { c: DARK, ...D });
+          b.box(px - 0.1, top + 1.4, pz - 0.1, px + 2.7, top + 3.7, pz + 2.7, { c: RUST, ...D });
+        }
+        if (H(i, 24) < 0.18) {
+          const rh = 1.05, t = 0.06;
+          for (const hy of [rh, rh * 0.5]) {
+            b.box(x0, top + hy, z0, x1, top + hy + t, z0 + t, { c: DARK, ...D });
+            b.box(x0, top + hy, z1 - t, x1, top + hy + t, z1, { c: DARK, ...D });
+            b.box(x0, top + hy, z0, x0 + t, top + hy + t, z1, { c: DARK, ...D });
+            b.box(x1 - t, top + hy, z0, x1, top + hy + t, z1, { c: DARK, ...D });
+          }
+          for (const [px, pz] of [[x0, z0], [x1 - t, z0], [x0, z1 - t], [x1 - t, z1 - t]]) b.box(px, top, pz, px + t, top + rh, pz + t, { c: DARK, ...D });
+        }
+      }
+      if (sy > 10 && H(i, 25) < 0.5) {
+        const nU = 2 + ((H(i, 26) * 5) | 0);
+        for (let j = 0; j < nU; j++) {
+          const face = (H(i, 27 + j) * 4) | 0, t = H(i, 40 + j);
+          const yy = 3.6 * (1 + ((H(i, 50 + j) * Math.max(1, sy / 3.6 - 3)) | 0)) + 0.55;
+          const px = x0 + 1 + (sx - 3) * t, pz = z0 + 1 + (sz - 3) * t;
+          if (face === 0) b.box(px, yy, z1, px + 1.0, yy + 0.65, z1 + 0.45, { c: WHITE, ...D });
+          else if (face === 1) b.box(px, yy, z0 - 0.45, px + 1.0, yy + 0.65, z0, { c: WHITE, ...D });
+          else if (face === 2) b.box(x1, yy, pz, x1 + 0.45, yy + 0.65, pz + 1.0, { c: WHITE, ...D });
+          else b.box(x0 - 0.45, yy, pz, x0, yy + 0.65, pz + 1.0, { c: WHITE, ...D });
+        }
+      }
+      if (sy > 8 && H(i, 60) < 0.35) {
+        const t = 0.5 + (sz - 1) * H(i, 61);
+        b.box(x1, 0.3, z0 + t, x1 + 0.2, top - 0.5, z0 + t + 0.2, { c: DARK, ...D });
+      }
+    }
+  }
+
+  // ----------------------------------------------------------------- postes, farolas y cableado
+  private genUtilities(b: Builder) {
+    const POLE: RGB = [0.2, 0.21, 0.22];
+    const put = (ax: 0 | 1, li: number, side: number) => {
+      const lc = lineC(li), hw = hwOf(li), spacing = hw > 10 ? 32 : 48;
+      const off = lc + side * (hw + 1.3);
+      const top = hw > 10 ? 9.5 : 8;
+      let pv: [number, number] | null = null;
+      for (let s = -MAP_HALF + 6 + ((li * 7) % spacing); s < MAP_HALF - 6; s += spacing) {
+        const nl = Math.round((s + MAP_HALF) / PITCH);
+        if (nl < 0 || nl > BLOCKS || Math.abs(s - lineC(nl)) < hwOf(nl) + 5.5) { pv = null; continue; }
+        const px = ax === 0 ? off : s, pz = ax === 0 ? s : off;
+        b.box(px - 0.14, 0, pz - 0.14, px + 0.14, top, pz + 0.14, { c: POLE, det: true });
+        // travesaño con dos puntos de anclaje de cable
+        if (ax === 0) b.box(px - 0.55, top - 0.45, pz - 0.05, px + 0.55, top - 0.38, pz + 0.05, { c: POLE, det: true });
+        else b.box(px - 0.05, top - 0.45, pz - 0.55, px + 0.05, top - 0.38, pz + 0.55, { c: POLE, det: true });
+        if (hash2(li * 131 + s, ax, 55) < 0.6) {
+          const ex = ax === 0 ? px - side * 1.8 : px, ez = ax === 0 ? pz : pz - side * 1.8;
+          if (ax === 0) {
+            b.box(Math.min(px, ex), top - 0.18, pz - 0.04, Math.max(px, ex), top - 0.1, pz + 0.04, { c: POLE, det: true });
+            b.box(ex - 0.3, top - 0.24, pz - 0.15, ex + 0.3, top - 0.14, pz + 0.15, { em: true, c: [3.4, 2.3, 1.1], st: 1 });
+          } else {
+            b.box(px - 0.04, top - 0.18, Math.min(pz, ez), px + 0.04, top - 0.1, Math.max(pz, ez), { c: POLE, det: true });
+            b.box(px - 0.15, top - 0.24, ez - 0.3, px + 0.15, top - 0.14, ez + 0.3, { em: true, c: [3.4, 2.3, 1.1], st: 1 });
+          }
+          b.lamps.push(ex, 0, ez);
+        }
+        if (pv) {
+          for (const lat of [-0.45, 0.45]) {
+            const ax0 = ax === 0 ? off + lat : pv[0], az0 = ax === 0 ? pv[1] : off + lat;
+            const ax1 = ax === 0 ? off + lat : px, az1 = ax === 0 ? pz : off + lat;
+            const y = top - 0.4;
+            let lx = ax0, ly = y, lz = az0;
+            for (let k = 1; k <= 4; k++) {
+              const t = k / 4;
+              const nx = ax0 + (ax1 - ax0) * t, nz = az0 + (az1 - az0) * t, ny = y - 4 * 0.6 * t * (1 - t);
+              b.seg(lx, ly, lz, nx, ny, nz);
+              lx = nx; ly = ny; lz = nz;
+            }
+          }
+        }
+        pv = [px, pz];
+      }
+    };
+    for (let li = 0; li <= BLOCKS; li++) {
+      const ave = hwOf(li) > 10;
+      for (const ax of [0, 1] as const) {
+        put(ax, li, 1);
+        if (ave) put(ax, li, -1);
+      }
+    }
+  }
+
+  // ----------------------------------------------------------------- meshes
+  private matC0!: THREE.MeshStandardMaterial;
+  private matC1!: THREE.MeshStandardMaterial;
+  private warm: THREE.InstancedMesh | null = null;
+  private createMeshes(b: Builder) {
+    const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+    const icoGeo = new THREE.IcosahedronGeometry(1, 0);
+    this.matC0 = makeConcrete(this.low, false, 0);
+    this.matC1 = makeConcrete(this.low, false, 1);
+    const matE = makeEmissive();
+    const matF = makeFoliage();
+    const lineMat = withAtmos(new THREE.LineBasicMaterial({ color: 0x0c0d0f }));
+    const make = (geo: THREE.BufferGeometry, mat: THREE.Material, list: Inst[], shadow: boolean) => {
+      const n = list.length;
+      const g = geo.clone();
+      const mesh = new THREE.InstancedMesh(g, mat, n);
+      const arr = mesh.instanceMatrix.array as Float32Array;
+      const col = new Float32Array(n * 3);
+      const st = new Float32Array(n);
+      for (let i = 0; i < n; i++) {
+        const o = list[i];
+        const k = i * 16;
+        arr[k] = o.sx; arr[k + 1] = 0; arr[k + 2] = 0; arr[k + 3] = 0;
+        arr[k + 4] = 0; arr[k + 5] = o.sy; arr[k + 6] = 0; arr[k + 7] = 0;
+        arr[k + 8] = 0; arr[k + 9] = 0; arr[k + 10] = o.sz; arr[k + 11] = 0;
+        arr[k + 12] = o.x; arr[k + 13] = o.y; arr[k + 14] = o.z; arr[k + 15] = 1;
+        col[i * 3] = o.r; col[i * 3 + 1] = o.g; col[i * 3 + 2] = o.b;
+        st[i] = o.st;
+      }
+      mesh.instanceColor = new THREE.InstancedBufferAttribute(col, 3);
+      g.setAttribute("aStyle", new THREE.InstancedBufferAttribute(st, 1));
+      mesh.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+      mesh.computeBoundingSphere();
+      mesh.matrixAutoUpdate = false;
+      mesh.castShadow = shadow && this.shadows;
+      mesh.receiveShadow = true;
+      this.stats.instances += n;
+      return mesh;
+    };
+    const maxY = (l: Inst[] | undefined) => { let m = 0; if (l) for (const o of l) m = Math.max(m, o.y + o.sy / 2); return m; };
+    const keys = new Set<number>([...b.solid.keys(), ...b.emis.keys(), ...b.foli.keys(), ...b.det.keys(), ...b.lines.keys()]);
+    keys.forEach((key) => {
+      const s = b.solid.get(key), e = b.emis.get(key), f = b.foli.get(key), d = b.det.get(key), ln = b.lines.get(key);
+      const far = key === -1;
+      const ix = key % NCH, iz = Math.floor(key / NCH);
+      const cx = far ? 0 : CH_ORG + (ix + 0.5) * CH, cz = far ? 0 : CH_ORG + (iz + 0.5) * CH;
+      const my = Math.max(maxY(s), maxY(e), maxY(f), maxY(d), 12);
+      const ch: Chunk = {
+        cx, cz, far, sphere: new THREE.Sphere(new THREE.Vector3(cx, my / 2, cz), Math.hypot(CH * 0.71, my / 2)),
+        solid: null, emis: null, foli: null, det: null, lines: null, lod: 0, occN: 0, lastF: -9, tall: false, gx0: 0, gz0: 0, gx1: 0, gz1: 0, shown: true,
+      };
+      if (s && s.length) { ch.solid = make(boxGeo, this.matC0, s, true); this.group.add(ch.solid); }
+      if (e && e.length) { ch.emis = make(boxGeo, matE, e, false); ch.emis.receiveShadow = false; this.group.add(ch.emis); }
+      if (f && f.length) { ch.foli = make(icoGeo, matF, f, true); this.group.add(ch.foli); }
+      if (d && d.length) { ch.det = make(boxGeo, this.matC0, d, false); this.group.add(ch.det); }
+      if (ln && ln.length) {
+        const g = new THREE.BufferGeometry();
+        g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(ln), 3));
+        ch.lines = new THREE.LineSegments(g, lineMat);
+        ch.lines.matrixAutoUpdate = false;
+        g.computeBoundingSphere();
+        this.stats.instances += ln.length / 6;
+        this.group.add(ch.lines);
+      }
+      this.chunks.push(ch);
+    });
+    this.stats.chunks = this.chunks.length;
+    this.stats.detail = b.det.size ? [...b.det.values()].reduce((a, l) => a + l.length, 0) : 0;
+    // mini-instancia que fuerza la compilación del shader del anillo medio antes del primer frame (evita tirón al cruzar de anillo)
+    const wg = boxGeo.clone();
+    wg.setAttribute("aStyle", new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
+    this.warm = new THREE.InstancedMesh(wg, this.matC1, 1);
+    this.warm.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array([1, 1, 1]), 3);
+    this.warm.position.set(0, -80, 0); this.warm.scale.setScalar(0.01); this.warm.frustumCulled = false;
+    this.group.add(this.warm);
+  }
+  /** Tras compilar los shaders, la instancia de calentamiento deja de dibujarse. */
+  finishWarm() { if (this.warm) { this.warm.visible = false; } }
+
+  // ----------------------------------------------------------------- oclusión: mapa de alturas (CPU, sin lecturas de GPU)
+  private hgt!: Float32Array;
+  private gn = 0;
+  private buildOcclusion(cb: number[]) {
+    const gn = (this.gn = Math.ceil((MAP_HALF * 2 + 240) / GS) + 1);
+    const h = (this.hgt = new Float32Array(gn * gn));
+    for (let i = 0; i < cb.length; i += 6) {
+      const x0 = cb[i], y0 = cb[i + 1], z0 = cb[i + 2], x1 = cb[i + 3], y1 = cb[i + 4], z1 = cb[i + 5];
+      if (y0 > 1.0 || y1 < 4 || x1 - x0 < 2.5 || z1 - z0 < 2.5) continue; // solo masas macizas apoyadas en el suelo
+      const gx0 = Math.max(0, Math.ceil((x0 - GO) / GS - 0.5)), gx1 = Math.min(gn - 1, Math.floor((x1 - GO) / GS - 0.5));
+      const gz0 = Math.max(0, Math.ceil((z0 - GO) / GS - 0.5)), gz1 = Math.min(gn - 1, Math.floor((z1 - GO) / GS - 0.5));
+      for (let gz = gz0; gz <= gz1; gz++) for (let gx = gx0; gx <= gx1; gx++) { const k = gz * gn + gx; if (y1 > h[k]) h[k] = y1; }
+    }
+    for (const ch of this.chunks) {
+      if (ch.far) continue;
+      ch.gx0 = Math.max(0, Math.floor((ch.cx - CH / 2 - GO) / GS)); ch.gx1 = Math.min(gn - 1, Math.floor((ch.cx + CH / 2 - GO) / GS));
+      ch.gz0 = Math.max(0, Math.floor((ch.cz - CH / 2 - GO) / GS)); ch.gz1 = Math.min(gn - 1, Math.floor((ch.cz + CH / 2 - GO) / GS));
+      for (let gz = ch.gz0; gz <= ch.gz1 && !ch.tall; gz++) for (let gx = ch.gx0; gx <= ch.gx1; gx++) if (h[gz * gn + gx] >= 2) { ch.tall = true; break; }
+    }
+  }
+
+  /** ¿Queda el chunk completamente oculto tras la silueta de la ciudad? Conservador: basta un punto visible. */
+  private isOccluded(ch: Chunk, ex: number, ey: number, ez: number): boolean {
+    const hg = this.hgt, gn = this.gn;
+    for (let gz = ch.gz0; gz <= ch.gz1; gz += 2) {
+      for (let gx = ch.gx0; gx <= ch.gx1; gx += 2) {
+        const th = hg[gz * gn + gx];
+        if (th < 2) continue;
+        const tx = GO + (gx + 0.5) * GS, tz = GO + (gz + 0.5) * GS;
+        const dx = tx - ex, dz = tz - ez, len = Math.sqrt(dx * dx + dz * dz);
+        if (len < GS * 3) return false;
+        const steps = Math.min(120, Math.ceil(len / GS));
+        const lim = len - GS * 2.6;
+        let blocked = false;
+        for (let s = 1; s < steps; s++) {
+          const t = s / steps;
+          if (t * len > lim) break;
+          const px = ex + dx * t, pz = ez + dz * t;
+          const ix = Math.floor((px - GO) / GS), iz = Math.floor((pz - GO) / GS);
+          if (ix < 0 || iz < 0 || ix >= gn || iz >= gn) continue;
+          const bh = hg[iz * gn + ix];
+          if (bh > 0 && bh > ey + (th - ey) * t + 1.0) { blocked = true; break; }
+        }
+        if (!blocked) return false;
+      }
+    }
+    return true;
+  }
+
+  // ----------------------------------------------------------------- colisión
+  private buildCollision(cb: number[]) {
+    this.nBoxes = cb.length / 6;
+    this.bx = new Float32Array(cb);
+    this.stamp = new Int32Array(this.nBoxes);
+    this.cells = new Array(C_N * C_N);
+    for (let i = 0; i < this.cells.length; i++) this.cells[i] = [];
+    for (let id = 0; id < this.nBoxes; id++) {
+      const o = id * 6;
+      const cx0 = clamp(Math.floor((this.bx[o] - C_ORG) / CS), 0, C_N - 1);
+      const cx1 = clamp(Math.floor((this.bx[o + 3] - C_ORG) / CS), 0, C_N - 1);
+      const cz0 = clamp(Math.floor((this.bx[o + 2] - C_ORG) / CS), 0, C_N - 1);
+      const cz1 = clamp(Math.floor((this.bx[o + 5] - C_ORG) / CS), 0, C_N - 1);
+      for (let cz = cz0; cz <= cz1; cz++) for (let cx = cx0; cx <= cx1; cx++) this.cells[cz * C_N + cx].push(id);
+    }
+  }
+
+  /** Devuelve ids de cajas que se solapan (estrictamente) con el AABB. */
+  query(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number, out: number[]): number {
+    out.length = 0;
+    this.stampId++;
+    const cx0 = clamp(Math.floor((minX - C_ORG) / CS), 0, C_N - 1);
+    const cx1 = clamp(Math.floor((maxX - C_ORG) / CS), 0, C_N - 1);
+    const cz0 = clamp(Math.floor((minZ - C_ORG) / CS), 0, C_N - 1);
+    const cz1 = clamp(Math.floor((maxZ - C_ORG) / CS), 0, C_N - 1);
+    const bx = this.bx;
+    for (let cz = cz0; cz <= cz1; cz++) {
+      for (let cx = cx0; cx <= cx1; cx++) {
+        const cell = this.cells[cz * C_N + cx];
+        for (let k = 0; k < cell.length; k++) {
+          const id = cell[k];
+          if (this.stamp[id] === this.stampId) continue;
+          this.stamp[id] = this.stampId;
+          const o = id * 6;
+          if (bx[o] < maxX && bx[o + 3] > minX && bx[o + 1] < maxY && bx[o + 4] > minY && bx[o + 2] < maxZ && bx[o + 5] > minZ) out.push(id);
+        }
+      }
+    }
+    return out.length;
+  }
+  private tmp: number[] = [];
+  overlaps(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number): boolean {
+    return this.query(minX, minY, minZ, maxX, maxY, maxZ, this.tmp) > 0;
+  }
+
+  // ----------------------------------------------------------------- balizas y utilería lejana
+  private makeBeaconMeshes() {
+    const geo = new THREE.CylinderGeometry(1.4, 2.2, 700, 24, 1, true);
+    for (const bc of this.beacons) {
+      bc.mat = makeBeamMaterial(new THREE.Color(1.0, 0.55, 0.15));
+      bc.beam = new THREE.Mesh(geo, bc.mat);
+      bc.beam.position.set(bc.pos.x, bc.pos.y + 350, bc.pos.z);
+      bc.beam.frustumCulled = false;
+      bc.beam.renderOrder = 5;
+      this.group.add(bc.beam);
+    }
+  }
+
+  private makeFarProps() {
+    const prof: THREE.Vector2[] = [];
+    for (let i = 0; i <= 16; i++) {
+      const t = i / 16;
+      const r = 60 - 24 * Math.sin(Math.min(t * 1.15, 1) * Math.PI * 0.62) + 4 * t * t;
+      prof.push(new THREE.Vector2(r, t * 240));
+    }
+    const geo = new THREE.LatheGeometry(prof, 28);
+    const mat = new THREE.MeshStandardMaterial({ color: 0x8a8a8a, roughness: 0.95, side: THREE.DoubleSide });
+    const lightGeo = new THREE.SphereGeometry(3, 8, 6);
+    const lightMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(6, 0.3, 0.15) });
+    for (const [x, z] of [[-1750, 900], [1700, -1350], [300, 2050], [-1200, -1850]] as [number, number][]) {
+      const m = new THREE.Mesh(geo, mat);
+      m.position.set(x, 0, z);
+      this.group.add(m);
+      const l = new THREE.Mesh(lightGeo, lightMat);
+      l.position.set(x, 244, z + 40);
+      this.group.add(l);
+    }
+  }
+
+  // ----------------------------------------------------------------- por frame
+  private frameNo = 0;
+  /**
+   * Visibilidad por chunk: distancia → frustum (para disparar la oclusión) → oclusión por mapa de alturas
+   * con histéresis → anillos de detalle (material completo / simplificado / props cercanos / cables).
+   * Cero asignaciones: solo recorre el array de chunks y escribe flags.
+   */
+  update(cam: THREE.Vector3, frustum: THREE.Frustum, cfg: { view: number; mid: number; detail: number; cables: boolean; night: number }, shadowFrame: boolean) {
+    const cull = cfg.view * 1.55 + 130;
+    const f = ++this.frameNo;
+    const chs = this.chunks, n = chs.length;
+    let vis = 0, occ = 0, evals = 0;
+    for (let i = 0; i < n; i++) {
+      const ch = chs[i];
+      if (ch.far) continue;
+      const dx = ch.cx - cam.x, dz = ch.cz - cam.z;
+      const nd = Math.max(0, Math.sqrt(dx * dx + dz * dz) - 85);
+      const inRange = nd < cull;
+      const inF = inRange && frustum.intersectsSphere(ch.sphere);
+      if (inF && ch.tall && nd > 100 && evals < 28) {
+        if (ch.lastF !== f - 1) { // acaba de entrar en pantalla → evaluación inmediata, sin histéresis
+          ch.occN = this.isOccluded(ch, cam.x, cam.y, cam.z) ? 3 : 0; evals++;
+        } else if ((i + f) % 8 === 0) {
+          if (this.isOccluded(ch, cam.x, cam.y, cam.z)) { if (ch.occN < 3) ch.occN++; } else ch.occN = 0;
+          evals++;
+        }
+      }
+      if (inF) ch.lastF = f;
+      // si no está en el frustum no se oculta (el shadow pass podría necesitarlo); three ya lo descarta del pase principal
+      const hidden = ch.occN >= 3 && inF && !shadowFrame;
+      const show = inRange && !hidden;
+      if (show) vis++; else if (inRange) occ++;
+      if (ch.lod === 0 && nd > cfg.mid + 15) { ch.lod = 1; if (ch.solid) ch.solid.material = this.matC1; if (ch.det) ch.det.material = this.matC1; }
+      else if (ch.lod === 1 && nd < cfg.mid - 15) { ch.lod = 0; if (ch.solid) ch.solid.material = this.matC0; if (ch.det) ch.det.material = this.matC0; }
+      if (ch.solid) ch.solid.visible = show;
+      if (ch.emis) ch.emis.visible = show;
+      if (ch.foli) ch.foli.visible = show && nd < cfg.view * 1.1;
+      if (ch.det) ch.det.visible = show && nd < cfg.detail;
+      if (ch.lines) ch.lines.visible = show && cfg.cables && nd < 420;
+    }
+    this.stats.visible = vis; this.stats.occluded = occ;
+    for (const s of this.signs) s.visible = Math.hypot(s.position.x - cam.x, s.position.z - cam.z) < cfg.view * 1.5;
+    for (const bc of this.beacons) bc.beam.visible = true;
+    if (this.fx) {
+      if (this.fx.glow) this.fx.glow.visible = cfg.night > 0.04;
+    }
+  }
+}

@@ -25,7 +25,7 @@ await page.addInitScript(() => {
   Math.random = () => { s ^= s << 13; s ^= s >>> 17; s ^= s << 5; return ((s >>> 0) % 1000003) / 1000003; };
 });
 const t0 = Date.now();
-await page.goto("file://" + path.resolve(file));
+await page.goto("file://" + path.resolve(file) + (process.env.QUERY ? "?" + process.env.QUERY : "")); // QUERY="opt=none" para la versión sin optimizaciones
 await page.getByText(NAMES[tier], { exact: true }).first().click();
 await page.getByText("Generar ciudad").click();
 await page.waitForFunction(() => window.__game && window.__game.ttpMs > 0, null, { timeout: 280000, polling: 500 });

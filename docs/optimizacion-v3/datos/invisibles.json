@@ -1,0 +1,75 @@
+{
+ "a_AABB_sin_instancia_de_render": 0,
+ "a2_AABB_cuya_malla_fue_podada_por_enterrada": 103,
+ "b_solidas_sin_AABB": {
+  "total": 4278,
+  "delgadas_lt_0_6m": 4251,
+  "altas_gt_8m": 4278,
+  "tipos": {
+   "poste/antena (<0.4 m)": 4168,
+   "mástil/farola/tronco fino": 110
+  }
+ },
+ "b_emisivas_sin_AABB": 7385,
+ "b_detalle_sin_AABB": 36866,
+ "b_follaje_sin_AABB": 5796,
+ "b_gigantes_far_sin_AABB": 114,
+ "gigantes_lejanos": {
+  "sectores": 8,
+  "dist_radial_min_m": 1357,
+  "instancias": 114
+ },
+ "poda": {
+  "total": 34148,
+  "underground": 0,
+  "duplicates": 0,
+  "contained": 146,
+  "union": 83,
+  "removed": 229,
+  "kept": 33919,
+  "boxesWithHiddenFace": 17254,
+  "hiddenFaces": 20686,
+  "hiddenAreaPct": 2.16,
+  "totalFaces": 203514,
+  "groundBottoms": 15736,
+  "coplanarPairs": 3814,
+  "ms": 165.06276000000003
+ },
+ "tiempos_ms_Node": {
+  "gen": 191.694453,
+  "prune": 165.06276000000003,
+  "meshes": 151.86687799999999,
+  "collision": 44.94349699999998,
+  "total": 572.901369
+ },
+ "zfight_emisivo_pared": {
+  "emisivosTotales": 7385,
+  "pares_a_menos_de_25cm": 4207,
+  "gapMin_cm": 4,
+  "z_fight_desde_d_m_para_gapMin": 317,
+  "mediana_cm": 10,
+  "z_fight_desde_d_m_mediana": 502
+ },
+ "resolucion_profundidad_cm": [
+  {
+   "d": 10,
+   "cm": 0
+  },
+  {
+   "d": 100,
+   "cm": 0.4
+  },
+  {
+   "d": 300,
+   "cm": 3.58
+  },
+  {
+   "d": 1000,
+   "cm": 39.75
+  },
+  {
+   "d": 2000,
+   "cm": 159.07
+  }
+ ]
+}

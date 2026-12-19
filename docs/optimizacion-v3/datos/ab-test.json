@@ -1,0 +1,66 @@
+{
+ "fails": 0,
+ "generacion_ms_mediana_Node": {
+  "base": 312,
+  "nuevoFlagsOff": 265,
+  "nuevoFlagsOn": 436,
+  "detalleOn": {
+   "gen": 63.88677899999993,
+   "prune": 150.57623300000023,
+   "meshes": 61.040727999999945,
+   "collision": 3.512253000000328,
+   "total": 281.83049500000016
+  }
+ },
+ "trayectoria": {
+  "escenarios": 8,
+  "pasos": 32000,
+  "eventos": {
+   "jump": 425,
+   "land": 176,
+   "roll": 213,
+   "step": 274,
+   "slide": 36,
+   "walljump": 118,
+   "mantle": 5,
+   "stagger": 2
+  },
+  "modos": {
+   "move": 2229,
+   "roll": 712,
+   "slide": 60,
+   "wallrun": 182,
+   "mantle": 17
+  }
+ },
+ "poda": {
+  "eliminadas": 229,
+  "rayos": 32569,
+  "rayosQueVenLaCaja": 0,
+  "informe": {
+   "total": 34148,
+   "underground": 0,
+   "duplicates": 0,
+   "contained": 146,
+   "union": 83,
+   "removed": 229,
+   "kept": 33919,
+   "boxesWithHiddenFace": 17254,
+   "hiddenFaces": 20686,
+   "hiddenAreaPct": 2.16,
+   "totalFaces": 203514,
+   "groundBottoms": 15736,
+   "coplanarPairs": 3814,
+   "ms": 150.57623300000023
+  },
+  "generado": {
+   "solid": 34148,
+   "emis": 7385,
+   "foli": 5796,
+   "det": 36866,
+   "far": 114,
+   "colliders": 29756,
+   "solidNoCol": 4278
+  }
+ }
+}
