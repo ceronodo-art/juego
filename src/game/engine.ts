@@ -3,7 +3,7 @@ import { World } from "./world";
 import { Player, type Inp } from "./player";
 import { Body } from "./body";
 import { GameAudio } from "./audio";
-import { SKY_UNIFORMS, makeSkyMaterial, shared, MAP_HALF, PITCH, BLOCKS } from "./materials";
+import { SKY_UNIFORMS, makeSkyMaterial, skyVoidColor, shared, MAP_HALF, PITCH, BLOCKS } from "./materials";
 import { ATMOS, withAtmos } from "./atmosphere";
 import { PostFX } from "./post";
 import { PerfMonitor, type PerfStats } from "./perf";
@@ -195,6 +195,7 @@ export class Engine {
   private scene = new THREE.Scene();
   private camera = new THREE.PerspectiveCamera(60, 1, 0.15, 6000);
   private sky!: THREE.Mesh;
+  private voidColor = new THREE.Color(0, 0, 0);
   private skyScene = new THREE.Scene();
   private skyProbe!: THREE.Mesh;
   private pmrem!: THREE.PMREMGenerator;
@@ -320,14 +321,17 @@ export class Engine {
     this.scene.add(this.sun, this.sun.target, this.sun2, this.sun2.target);
 
     // cielo
-    const skyMat = makeSkyMaterial();
-    this.sky = new THREE.Mesh(new THREE.SphereGeometry(100, 32, 16), skyMat);
+    // Solo el hemisferio superior + una falda de ~8° bajo el horizonte (visible desde torres por encima del muro). La mitad inferior de la esfera
+    // ya no existe: el vacío bajo el horizonte es el color de fondo del clear (scene.background), que coincide con el borde de la falda.
+    const skyMat = makeSkyMaterial(true);
+    this.scene.background = this.voidColor;
+    this.sky = new THREE.Mesh(new THREE.SphereGeometry(100, 32, 9, 0, Math.PI * 2, 0, Math.PI / 2 + 0.1405), skyMat);
     // Orden de dibujo (opacos): ciudad cercana (0) → gigantes lejanos (1) → suelo (2) → cielo (3).
     // Antes: cielo (-1000) y suelo (material.id menor) se sombreaban ENTEROS primero y los edificios los tapaban después.
     // El cielo ya fuerza z = w (profundidad 1.0) y no escribe depth, así que al final solo pinta los píxeles que quedan libres.
     this.sky.renderOrder = OPT.order ? 20 : -1000; this.sky.frustumCulled = false;
     this.scene.add(this.sky);
-    this.skyProbe = new THREE.Mesh(new THREE.SphereGeometry(100, 32, 16), skyMat);
+    this.skyProbe = new THREE.Mesh(new THREE.SphereGeometry(100, 32, 16), makeSkyMaterial(false)); // mapa de entorno (IBL): esfera completa, nunca se dibuja en pantalla
     this.skyScene.add(this.skyProbe);
     this.pmrem = new THREE.PMREMGenerator(renderer);
 
@@ -580,6 +584,7 @@ export class Engine {
     SKY_UNIFORMS.uHorizon.value.copy(e.horizon);
     SKY_UNIFORMS.uSunColor.value.copy(e.sunColor);
     SKY_UNIFORMS.uSunSize.value = e.sunSize;
+    skyVoidColor(e.horizon, e.night, this.voidColor);
     shared.uNight.value = e.night;
     shared.uWet.value = e.wet;
     shared.uSunW.value.copy(this.sunDir);
@@ -1023,6 +1028,7 @@ export class Engine {
     // el near plane nunca puede cortar un muro (se vería el interior hueco): esfera de seguridad = esquina del near plane + margen
     const th = Math.tan((cam.fov * Math.PI) / 360);
     this.world.clearCamera(cam.position, cam.near * Math.sqrt(1 + th * th * (1 + cam.aspect * cam.aspect)) + 0.04);
+    this.world.contain(cam.position, null, 0.5); // la cámara tampoco puede salir del muro (ni asomarse a lo que hay detrás)
   }
 
   // ------------------------------------------------------------------ miradores

@@ -81,6 +81,7 @@ export class Player {
 
   respawn(p: THREE.Vector3, yaw: number) {
     this.pos.copy(p);
+    this.world.contain(this.pos, null, R);
     this.vel.set(0, 0, 0);
     this.mode = "move";
     this.crouching = false;
@@ -221,6 +222,7 @@ export class Player {
       this.pos.z += this.vel.z * sd;
       this.collideH(1, this.vel.z * sd, gnd);
       landed = this.moveY(this.vel.y * sd, startGround && !this.jumped) || landed;
+      this.world.contain(this.pos, this.vel, R); // límite del mapa: a ninguna altura se puede cruzar el plano interior del muro
     }
     this.onGround = landed;
     if (landed && this.vel.y > 0) this.vel.y = 0;
@@ -384,11 +386,13 @@ export class Player {
     this.pos.x = this.mStart.x + (this.mTarget.x - this.mStart.x) * e(fw);
     this.pos.z = this.mStart.z + (this.mTarget.z - this.mStart.z) * e(fw);
     this.pos.y = this.mStart.y + (this.mTarget.y - this.mStart.y) * e(up);
+    this.world.contain(this.pos, null, R);
     this.faceYaw = Math.atan2(this.mDir.x, this.mDir.y);
     this.speed = 0;
     if (p >= 1) {
       this.mode = "move";
       this.pos.copy(this.mTarget);
+      this.world.contain(this.pos, null, R);
       this.onGround = true;
       const s = Math.min(this.mEntry * 0.8, 7.0);
       this.vel.set(this.mDir.x * s, -2, this.mDir.y * s);

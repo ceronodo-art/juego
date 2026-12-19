@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { mulberry32 } from "./rng";
-import { shared, MAP_HALF, PITCH, BLOCKS } from "./materials";
+import { shared, MAP_HALF, WALL_IN, PITCH, BLOCKS } from "./materials";
 import { ATMOS } from "./atmosphere";
 
 /**
@@ -25,9 +25,12 @@ export function makeTraffic(maxCars = 1400): THREE.Points {
     const li = Math.floor(rng() * (BLOCKS + 1));
     const hw = hwOf(li);
     const dir = rng() < 0.5 ? 1 : -1;
-    const lane = dir * hw * (0.35 + 0.35 * rng());
+    let lane = dir * hw * (0.35 + 0.35 * rng());
     const phase = rng();
-    const speed = (hw > 10 ? 9 + rng() * 7 : 5 + rng() * 5) * dir;
+    let speed = (hw > 10 ? 9 + rng() * 7 : 5 + rng() * 5) * dir;
+    // las calles de las líneas 0 y 24 corren pegadas al muro: un carril que cayera detrás de su cara interior (luces rojas visibles tras el muro desde una torre)
+    // se refleja al otro lado de la calzada (con su sentido de marcha) para que ningún coche nazca fuera del límite
+    if (Math.abs(lineC(li) + lane) + 0.72 + 1.5 > WALL_IN) { lane = -lane; speed = -speed; }
     for (let s = -1; s <= 1; s += 2) {
       road[k * 4] = axis; road[k * 4 + 1] = lineC(li); road[k * 4 + 2] = lane; road[k * 4 + 3] = phase;
       info[k * 3] = speed; info[k * 3 + 1] = s * 0.72; info[k * 3 + 2] = rng();

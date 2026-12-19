@@ -18,6 +18,8 @@ export const shared = {
 export const MAP_HALF = 1152; // la ciudad ocupa [-MAP_HALF, MAP_HALF]
 export const PITCH = 96; // distancia entre ejes de calles
 export const BLOCKS = 24; // 24 x 24 manzanas
+/** Cara interior del muro perimetral (plano de contención). Nada existe más allá de ±WALL_IN. */
+export const WALL_IN = MAP_HALF + 6;
 
 const NOISE_GLSL = /* glsl */ `
 float h21(vec2 p){ p = fract(p*vec2(123.34,456.21)); p += dot(p,p+45.32); return fract(p.x*p.y); }
@@ -590,8 +592,20 @@ export const SKY_UNIFORMS = {
   uTime: shared.uTime,
 };
 
-export function makeSkyMaterial(): THREE.ShaderMaterial {
+/** Profundidad (seno del ángulo bajo el horizonte) de la falda del cielo visible: ~8°. Por debajo de ella solo hay color de fondo (vacío). */
+export const SKY_SKIRT = Math.sin(0.1405);
+/** Color del vacío bajo el horizonte: exactamente lo que el cielo da en y = 0 sin sol/nubes (horizonte·1.044 + resplandor nocturno de la ciudad). */
+export function skyVoidColor(horizon: THREE.Color, night: number, out: THREE.Color): THREE.Color {
+  return out.setRGB(horizon.r * 1.044 + 0.25 * night, horizon.g * 1.044 + 0.25 * night * 0.42, horizon.b * 1.044 + 0.25 * night * 0.18);
+}
+
+/**
+ * skirt = true: cielo VISIBLE. Solo se dibuja el hemisferio superior más una falda de ~8° bajo el horizonte (visible desde torres, por encima del muro),
+ * donde el resplandor del sol/halo se funde con el color del vacío. skirt = false: esfera completa (solo para el mapa de entorno/IBL, nunca se ve).
+ */
+export function makeSkyMaterial(skirt = false): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
+    defines: skirt ? { SKIRT: 1 } : {},
     uniforms: SKY_UNIFORMS,
     side: THREE.BackSide,
     depthWrite: false,
@@ -649,6 +663,12 @@ export function makeSkyMaterial(): THREE.ShaderMaterial {
           float s = step(0.9984, r) * (0.4 + 0.6*h31(g+7.3));
           col += vec3(0.8,0.9,1.0) * s * uNight * smoothstep(0.02, 0.3, y) * (1.-cloud);
         }
+        #ifdef SKIRT
+        if (y < 0.0) {
+          vec3 bg = uHorizon*1.044 + vec3(1.0, 0.42, 0.18)*0.25*uNight;
+          col = mix(bg, col, smoothstep(${(-SKY_SKIRT).toFixed(5)}, 0.0, y));
+        }
+        #endif
         gl_FragColor = vec4(col, 1.0);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>

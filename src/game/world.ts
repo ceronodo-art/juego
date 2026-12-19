@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { mulberry32, hash2, vnoise, clamp } from "./rng";
-import { MAP_HALF, PITCH, BLOCKS, makeConcrete, makeFoliage, makeBeamMaterial, makeEmissive } from "./materials";
+import { MAP_HALF, WALL_IN, PITCH, BLOCKS, makeConcrete, makeFoliage, makeBeamMaterial, makeEmissive } from "./materials";
 import { withAtmos } from "./atmosphere";
 import { makeTraffic, makeLampGlow } from "./cityfx";
 import { OPT } from "./opt";
@@ -8,7 +8,9 @@ import { maskFaces, type FaceReport } from "./faces";
 
 type RGB = [number, number, number];
 interface Inst { x: number; y: number; z: number; sx: number; sy: number; sz: number; r: number; g: number; b: number; st: number }
-interface BoxOpts { c?: RGB; st?: number; col?: boolean; em?: boolean; det?: boolean }
+interface BoxOpts { c?: RGB; st?: number; col?: boolean; em?: boolean; det?: boolean; pc?: boolean }
+/** Hueco en una cara de caja (la cara de la torre desaparece detrás de un anuncio): coordenadas absolutas en los ejes (u, w) de la cara. */
+interface Hole { f: number; u0: number; u1: number; w0: number; w1: number; cells: number[] }
 interface Rect { x0: number; x1: number; z0: number; z1: number; cx: number; cz: number; w: number; d: number }
 type Rng = () => number;
 
@@ -21,8 +23,12 @@ const C_N = Math.ceil(2800 / CS) + 1;
 const LH = 2.4; // altura de "nivel" (se puede subir con salto + trepa)
 /** Transmitancia de niebla bajo la cual un chunk ya no aporta píxeles: exp(-(k)²) = 0.1 % ⇒ k = √ln(1000) ≈ 2.63 (margen extra para luces HDR). */
 const FOG_CUT_K = Math.sqrt(Math.log(1000));
-/** Muro perimetral: cara interior en ±WALL_IN, exterior en ±WALL_OUT. Fuera de él no existe NADA. */
-const WALL_IN = MAP_HALF + 6, WALL_T = 30, WALL_H = 95;
+/**
+ * Muro perimetral. Solo existen DOS superficies suyas: la cara interior (plano en ±WALL_IN, siempre visible desde la ciudad) y la cara superior
+ * (franja de WALL_T m a y = WALL_H, solo se dibuja con la cámara por encima). No hay cara exterior, ni testas, ni nada detrás: fuera del muro no existe NADA.
+ * La contención es un plano vertical infinito en la cara interior (colisión + sujeción dura del jugador): no se puede subir, pisar ni cruzar a ninguna altura.
+ */
+const WALL_T = 30, WALL_H = 95;
 
 const hwOf = (i: number) => (i % 4 === 0 ? 17 : 9);
 const lineC = (i: number) => (i - BLOCKS / 2) * PITCH;
@@ -51,6 +57,8 @@ class Builder {
   lines = new Map<number, number[]>();
   lamps: number[] = [];
   cb: number[] = [];
+  /** Colisión de props (farolas, postes, mástiles, antenas, aires, barandillas…): va APARTE de cb para no alterar el índice que usa genDetail. */
+  pc: number[] = [];
   static key(x: number, z: number) {
     const ix = clamp(Math.floor((x - CH_ORG) / CH), 0, NCH - 1);
     const iz = clamp(Math.floor((z - CH_ORG) / CH), 0, NCH - 1);
@@ -61,18 +69,20 @@ class Builder {
     if (!a) { a = []; map.set(key, a); }
     a.push(i);
   }
-  box(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, o: BoxOpts = {}) {
+  box(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, o: BoxOpts = {}): Inst | null {
     const sx = x1 - x0, sy = y1 - y0, sz = z1 - z0;
-    if (sx <= 0.001 || sy <= 0.001 || sz <= 0.001) return;
+    if (sx <= 0.001 || sy <= 0.001 || sz <= 0.001) return null;
     const c = o.c ?? [1, 1, 1];
     const i: Inst = { x: (x0 + x1) / 2, y: (y0 + y1) / 2, z: (z0 + z1) / 2, sx, sy, sz, r: c[0], g: c[1], b: c[2], st: o.st ?? 0 };
     const key = Builder.key(i.x, i.z);
     this.push(o.em ? this.emis : o.det ? this.det : this.solid, key, i);
     if (o.col !== false && !o.em && !o.det) this.cb.push(x0, y0, z0, x1, y1, z1);
+    else if (o.pc) this.pc.push(x0, y0, z0, x1, y1, z1);
+    return i;
   }
   // caja por centro/tamaño
-  cbx(cx: number, cz: number, w: number, d: number, y0: number, y1: number, o: BoxOpts = {}) {
-    this.box(cx - w / 2, y0, cz - d / 2, cx + w / 2, y1, cz + d / 2, o);
+  cbx(cx: number, cz: number, w: number, d: number, y0: number, y1: number, o: BoxOpts = {}): Inst | null {
+    return this.box(cx - w / 2, y0, cz - d / 2, cx + w / 2, y1, cz + d / 2, o);
   }
   seg(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) {
     const key = Builder.key((x0 + x1) / 2, (z0 + z1) / 2);
@@ -88,6 +98,73 @@ class Builder {
 const tn = (c: RGB, rng: Rng, k = 0.07): RGB => [c[0] * (1 + (rng() - 0.5) * k * 2), c[1] * (1 + (rng() - 0.5) * k * 2), c[2] * (1 + (rng() - 0.5) * k * 2)];
 const pick = <T,>(a: T[], rng: Rng): T => a[Math.floor(rng() * a.length) % a.length];
 const rr = (rng: Rng, a: number, b: number) => a + (b - a) * rng();
+
+// ---------------------------------------------------------------- caras de caja (mismo orden de bits que faces.ts: +Y, +X, −X, +Z, −Z, −Y)
+const FA = [1, 0, 0, 2, 2, 1], FS = [1, 1, -1, 1, -1, -1];
+const CU = [0, 1, 1, 0], CV = [0, 0, 1, 1];
+
+/**
+ * Descompone la cara `h.f` de la caja `o` en la rejilla 3×3 que deja `h` como celda central y devuelve las 8 celdas laterales (u0,u1,w0,w1).
+ * Rejilla completa (no 4 tiras): no hay uniones en T, así que los bordes de las celdas son estancos (sin grietas de un píxel).
+ */
+function holeCells(o: Inst, h: Hole): number[] {
+  const a = FA[h.f], u = (a + 1) % 3, w = (a + 2) % 3;
+  const c = [o.x, o.y, o.z], z = [o.sx, o.sy, o.sz];
+  const mnu = c[u] - z[u] / 2, mxu = c[u] + z[u] / 2, mnw = c[w] - z[w] / 2, mxw = c[w] + z[w] / 2;
+  const u0 = Math.max(h.u0, mnu), u1 = Math.min(h.u1, mxu), w0 = Math.max(h.w0, mnw), w1 = Math.min(h.w1, mxw);
+  if (u1 - u0 < 1e-6 || w1 - w0 < 1e-6) return [];
+  const us = [mnu, u0, u1, mxu], ws = [mnw, w0, w1, mxw], out: number[] = [];
+  for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) {
+    if (i === 1 && j === 1) continue;
+    if (us[i + 1] - us[i] > 1e-6 && ws[j + 1] - ws[j] > 1e-6) out.push(us[i], us[i + 1], ws[j], ws[j + 1]);
+  }
+  return out;
+}
+
+/** Escritor de caras con el formato de vértice de la malla de hormigón (posición, normal, aLoc, aSize, color). Cada cara puede ser un subrectángulo de la caja. */
+class FaceBuf {
+  private pos: Float32Array; private nor: Int8Array; private loc: Int8Array; private siz: Float32Array; private col: Float32Array; private idx: Uint16Array | Uint32Array;
+  private v = 0; private q = 0;
+  private c = [0, 0, 0]; private sz = [0, 0, 0]; private p = [0, 0, 0];
+  constructor(readonly nf: number) {
+    const nv = nf * 4;
+    this.pos = new Float32Array(nv * 3); this.nor = new Int8Array(nv * 3); this.loc = new Int8Array(nv * 4); this.siz = new Float32Array(nv * 3); this.col = new Float32Array(nv * 3);
+    this.idx = nv > 65535 ? new Uint32Array(nf * 6) : new Uint16Array(nf * 6);
+  }
+  /** Cara f de la caja o; (u0,u1,w0,w1) opcional = subrectángulo en coordenadas absolutas de los ejes (u, w) de la cara. */
+  emit(o: Inst, f: number, u0?: number, u1?: number, w0?: number, w1?: number) {
+    const { c, sz, p } = this;
+    c[0] = o.x; c[1] = o.y; c[2] = o.z; sz[0] = o.sx; sz[1] = o.sy; sz[2] = o.sz;
+    const a = FA[f], sg = FS[f], u = (a + 1) % 3, w = (a + 2) % 3;
+    const pa = sg > 0 ? c[a] + sz[a] / 2 : c[a] - sz[a] / 2;
+    if (u0 === undefined) { u0 = c[u] - sz[u] / 2; u1 = c[u] + sz[u] / 2; w0 = c[w] - sz[w] / 2; w1 = c[w] + sz[w] / 2; }
+    for (let k = 0; k < 4; k++) {
+      const kk = sg > 0 ? k : (4 - k) % 4; // orden inverso para caras negativas: sigue siendo antihorario visto desde fuera
+      p[a] = pa; p[u] = CU[kk] ? u1! : u0; p[w] = CV[kk] ? w1! : w0!;
+      const o3 = this.v * 3, o4 = this.v * 4;
+      this.pos[o3] = p[0]; this.pos[o3 + 1] = p[1]; this.pos[o3 + 2] = p[2];
+      this.nor[o3 + a] = sg * 127;
+      this.loc[o4] = Math.round(((p[0] - c[0]) / sz[0]) * 254); this.loc[o4 + 1] = Math.round(((p[1] - c[1]) / sz[1]) * 254); this.loc[o4 + 2] = Math.round(((p[2] - c[2]) / sz[2]) * 254);
+      this.loc[o4 + 3] = o.st;
+      this.siz[o3] = o.sx; this.siz[o3 + 1] = o.sy; this.siz[o3 + 2] = o.sz;
+      this.col[o3] = o.r; this.col[o3 + 1] = o.g; this.col[o3 + 2] = o.b;
+      this.v++;
+    }
+    const b0 = this.v - 4;
+    this.idx[this.q++] = b0; this.idx[this.q++] = b0 + 1; this.idx[this.q++] = b0 + 2; this.idx[this.q++] = b0; this.idx[this.q++] = b0 + 2; this.idx[this.q++] = b0 + 3;
+  }
+  geometry(): THREE.BufferGeometry {
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.BufferAttribute(this.pos, 3));
+    g.setAttribute("normal", new THREE.BufferAttribute(this.nor, 3, true));
+    g.setAttribute("aLoc", new THREE.BufferAttribute(this.loc, 4, true));
+    g.setAttribute("aSize", new THREE.BufferAttribute(this.siz, 3));
+    g.setAttribute("color", new THREE.BufferAttribute(this.col, 3));
+    g.setIndex(new THREE.BufferAttribute(this.idx, 1));
+    g.computeBoundingSphere();
+    return g;
+  }
+}
 
 function tree(b: Builder, x: number, z: number, s: number, rng: Rng) {
   b.cbx(x, z, 0.5 * s, 0.5 * s, 0, 2.6 * s, { c: [0.45, 0.33, 0.25], col: true });
@@ -183,8 +260,8 @@ function roofDetails(b: Builder, x0: number, z0: number, x1: number, z1: number,
   if (big && rng() < 0.3) {
     const px = rr(rng, x0 + 2, x1 - 2), pz = rr(rng, z0 + 2, z1 - 2);
     const mh = rr(rng, 9, 18);
-    b.cbx(px, pz, 0.35, 0.35, h, h + mh, { c: [0.3, 0.3, 0.32], col: false });
-    b.cbx(px, pz, 0.7, 0.7, h + mh, h + mh + 0.7, { em: true, c: [5, 0.25, 0.12] });
+    b.cbx(px, pz, 0.35, 0.35, h, h + mh, { c: [0.3, 0.3, 0.32], col: false, pc: true });
+    b.cbx(px, pz, 0.7, 0.7, h + mh, h + mh + 0.7, { em: true, pc: true, c: [5, 0.25, 0.12] });
   }
   if (rng() < 0.09) {
     const n = pick(NEON, rng);
@@ -197,6 +274,9 @@ export interface Chunk {
   solid: THREE.Mesh | null; emis: THREE.InstancedMesh | null; foli: THREE.InstancedMesh | null; det: THREE.InstancedMesh | null; lines: THREE.LineSegments | null;
   lod: number; nS: number; nE: number; nF: number; // caras sólidas / emisivas / follaje (estadísticas de lo dibujado)
 }
+
+/** Trozo de muro (hasta 4 segmentos de 96 m): `top` = cara superior (solo con la cámara por encima); si no, cara interior. */
+interface WallPart { mesh: THREE.Mesh; top: boolean; x0: number; x1: number; z0: number; z1: number; lod: number }
 
 export class World {
   group = new THREE.Group();
@@ -213,7 +293,7 @@ export class World {
   private chunks: Chunk[] = [];
   /** Solo lectura, para el modo debug (visibilidad por chunk, esferas, pop-in). */
   get chunkList(): readonly Chunk[] { return this.chunks; }
-  private shafts: { cx: number; cz: number; w: number; d: number; H: number }[] = [];
+  private shafts: { cx: number; cz: number; w: number; d: number; H: number; inst: Inst | null }[] = [];
   private terraces = new Map<string, { cells: { x0: number; x1: number; z0: number; z1: number; h: number }[][] }>();
   private low: boolean;
   shadows: boolean;
@@ -264,23 +344,24 @@ export class World {
     this.genRoads(b, mulberry32(777));
     await this.slice(report, 0.6, "Calzadas");
     this.genViaducts(b, mulberry32(4242));
-    this.genBoundary(b);
+    this.genBoundary();
     await this.slice(report, 0.64, "Rótulos");
     this.genSigns(mulberry32(31337));
     await this.slice(report, 0.68, "Detalle urbano");
     this.genDetail(b);
     await this.slice(report, 0.74, "Servicios urbanos");
     this.genUtilities(b);
+    this.seal(b);
     const tGen = performance.now();
     this.buildMs.gen = tGen - tBuild0;
     await this.slice(report, 0.8, "Mallas instanciadas");
     const cnt = (m: Map<number, Inst[]>) => { let n = 0; m.forEach((l) => (n += l.length)); return n; };
-    this.genCounts = { solid: cnt(b.solid), emis: cnt(b.emis), foli: cnt(b.foli), det: cnt(b.det), colliders: b.cb.length / 6 };
+    this.genCounts = { solid: cnt(b.solid), emis: cnt(b.emis), foli: cnt(b.foli), det: cnt(b.det), colliders: (b.cb.length + b.pc.length) / 6 + 4 };
     this.createMeshes(b);
     this.buildMs.meshes = performance.now() - tGen - this.buildMs.prune;
     await this.slice(report, 0.88, "Colisión");
     const tCol = performance.now();
-    this.buildCollision(b.cb);
+    this.buildCollision(b.cb.concat(b.pc, this.wallColliders()));
     this.buildMs.collision = performance.now() - tCol;
     await this.slice(report, 0.94, "Balizas");
     this.makeBeaconMeshes();
@@ -461,13 +542,13 @@ export class World {
     const cx = R.cx + ox, cz = R.cz + oz;
     const sh = pick([1, 2, 3, 4, 1, 2], rng);
     const c = tn(tint, rng, 0.05);
-    b.cbx(cx, cz, w, d, 0, H, { c, st: sh });
+    const main = b.cbx(cx, cz, w, d, 0, H, { c, st: sh });
     if (isB) {
       spiralStairs(b, cx, cz, w, d, H, Math.floor(rng() * 4), tint, rng);
       // corona del mirador
       b.cbx(cx + w * 0.3, cz - d * 0.3, 5, 5, H, H + 3.4, { c: tn(tint, rng, 0.05) });
-      b.cbx(cx - w * 0.3, cz + d * 0.3, 0.5, 0.5, H, H + 22, { c: [0.3, 0.3, 0.32], col: false });
-      b.cbx(cx - w * 0.3, cz + d * 0.3, 0.9, 0.9, H + 22, H + 22.9, { em: true, c: [5, 0.25, 0.12] });
+      b.cbx(cx - w * 0.3, cz + d * 0.3, 0.5, 0.5, H, H + 22, { c: [0.3, 0.3, 0.32], col: false, pc: true });
+      b.cbx(cx - w * 0.3, cz + d * 0.3, 0.9, 0.9, H + 22, H + 22.9, { em: true, pc: true, c: [5, 0.25, 0.12] });
       // torres satélite que se pueden alcanzar saltando desde la escalera
       const corners: [number, number][] = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
       corners.forEach((cr, idx) => {
@@ -484,7 +565,7 @@ export class World {
       const bc = new THREE.Vector3(cx, H, cz);
       this.beacons.push({ pos: bc, name: this.beaconNames[beaconIdx % this.beaconNames.length], found: false, beam: null as unknown as THREE.Mesh, mat: null as unknown as THREE.ShaderMaterial });
       b.cbx(cx, cz, 2.2, 2.2, H, H + 0.6, { c: [0.25, 0.25, 0.27] });
-      b.cbx(cx, cz, 1.0, 1.0, H + 0.6, H + 0.9, { em: true, c: [0.4, 2.6, 3.0] });
+      b.cbx(cx, cz, 1.0, 1.0, H + 0.6, H + 0.9, { em: true, pc: true, c: [0.4, 2.6, 3.0] });
     } else {
       // podio + voladizos + coronación
       const podium = rng() < 0.8;
@@ -498,8 +579,8 @@ export class World {
       b.cbx(cx, cz, w + 9, d + 9, H * 0.58, H * 0.58 + 6, { c: tn(tint, rng, 0.05), st: 3 });
       if (rng() < 0.6) b.cbx(cx, cz, w + 5, d + 5, H * 0.82, H * 0.82 + 3.5, { c: tn(tint, rng, 0.05), st: 0 });
       b.cbx(cx, cz, w * 0.55, d * 0.55, H, H + 9, { c: tn(tint, rng, 0.05), st: 2 });
-      b.cbx(cx, cz, 0.6, 0.6, H + 9, H + 9 + rr(rng, 20, 40), { c: [0.3, 0.3, 0.32], col: false });
-      b.cbx(cx, cz, 1.0, 1.0, H + 40, H + 41, { em: true, c: [5, 0.25, 0.12] });
+      b.cbx(cx, cz, 0.6, 0.6, H + 9, H + 9 + rr(rng, 20, 40), { c: [0.3, 0.3, 0.32], col: false, pc: true });
+      b.cbx(cx, cz, 1.0, 1.0, H + 40, H + 41, { em: true, pc: true, c: [5, 0.25, 0.12] });
       if (rng() < 0.5) {
         const sx = cx + (rng() < 0.5 ? -1 : 1) * (w / 2 + 12);
         const sz2 = cz + (rng() < 0.5 ? -1 : 1) * (d / 2 + 6);
@@ -508,7 +589,7 @@ export class World {
           b.cbx(sx, sz2, 9, 9, 0, sH, { c: tn(tint, rng, 0.08), st: pick([1, 2], rng) });
         }
       }
-      if (H > 90) this.shafts.push({ cx, cz, w, d, H });
+      if (H > 90) this.shafts.push({ cx, cz, w, d, H, inst: main });
     }
   }
 
@@ -599,7 +680,7 @@ export class World {
           b.cbx(Q.cx, Q.cz, hs * 2, hs * 2, 0, (s + 1) * 0.5, { c: tn(tint, rng, 0.03), st: 0 });
         }
         b.cbx(Q.cx, Q.cz, 3, 3, 4, 11, { c: tn(tint, rng, 0.04), st: 0 });
-        b.cbx(Q.cx, Q.cz, 0.5, 0.5, 11, 14, { em: true, c: pick(NEON, rng) });
+        b.cbx(Q.cx, Q.cz, 0.5, 0.5, 11, 14, { em: true, pc: true, c: pick(NEON, rng) });
         break;
       }
       case "monolith": {
@@ -712,9 +793,9 @@ export class World {
             for (const s of [-1, 1]) {
               const lat = s * (hw + 1.4);
               const px = axisZ ? c + lat : t, pz = axisZ ? t : c + lat;
-              b.cbx(px, pz, 0.28, 0.28, 0, 9, { c: [0.22, 0.22, 0.24], col: false });
+              b.cbx(px, pz, 0.28, 0.28, 0, 9, { c: [0.22, 0.22, 0.24], col: false, pc: true });
               const hx = axisZ ? px - s * 0.9 : px, hz = axisZ ? pz : pz - s * 0.9;
-              b.cbx(hx, hz, axisZ ? 1.9 : 0.55, axisZ ? 0.55 : 1.9, 8.9, 9.15, { em: true, c: [3.4, 2.0, 0.85] });
+              b.cbx(hx, hz, axisZ ? 1.9 : 0.55, axisZ ? 0.55 : 1.9, 8.9, 9.15, { em: true, pc: true, c: [3.4, 2.0, 0.85] });
             }
           }
         }
@@ -764,23 +845,31 @@ export class World {
     }
   }
 
-  // ----------------------------------------------------------------- muro perimetral + telón de fondo lejano
-  private genBoundary(b: Builder) {
-    const E = WALL_IN, T = WALL_T, H = WALL_H;
-    const c: RGB = [0.55, 0.55, 0.57];
-    const seg = 96;
+  // ----------------------------------------------------------------- muro perimetral
+  /**
+   * El muro se genera como datos (segmentos de 96 m idénticos a los de antes, para conservar el mismo hormigón) pero NO entra en el Builder:
+   * así no recibe detalle de azotea (antenas, aires, barandillas, luces rojas), no entra en el suelo ni en la poda de caras, y solo se
+   * crean sus dos caras visibles (interior + superior) en `createWall`. Su colisión es un plano vertical infinito (ver `wallColliders`).
+   */
+  private wallSegs: { side: number; k: number; o: Inst }[] = [];
+  private genBoundary() {
+    const E = WALL_IN, T = WALL_T, H = WALL_H, seg = 96;
+    const sideK = [0, 0, 0, 0];
     for (let t = -E - T; t < E + T; t += seg) {
       const t1 = Math.min(t + seg, E + T);
-      b.box(t, 0, E, t1, H, E + T, { c, st: 0 });
-      b.box(t, 0, -E - T, t1, H, -E, { c, st: 0 });
-      b.box(E, 0, t, E + T, H, t1, { c, st: 0 });
-      b.box(-E - T, 0, t, -E, H, t1, { c, st: 0 });
-      // franja de luz roja
-      b.box(t, H - 6, E - 0.1, t1, H - 5, E, { em: true, c: [3.2, 0.25, 0.12] });
-      b.box(t, H - 6, -E, t1, H - 5, -E + 0.1, { em: true, c: [3.2, 0.25, 0.12] });
-      b.box(E - 0.1, H - 6, t, E, H - 5, t1, { em: true, c: [3.2, 0.25, 0.12] });
-      b.box(-E, H - 6, t, -E + 0.1, H - 5, t1, { em: true, c: [3.2, 0.25, 0.12] });
+      const mk = (side: number, x0: number, z0: number, x1: number, z1: number) => {
+        this.wallSegs.push({ side, k: sideK[side]++, o: { x: (x0 + x1) / 2, y: H / 2, z: (z0 + z1) / 2, sx: x1 - x0, sy: H, sz: z1 - z0, r: 0.55, g: 0.55, b: 0.57, st: 0 } });
+      };
+      mk(0, t, E, t1, E + T); mk(1, t, -E - T, t1, -E); mk(2, E, t, E + T, t1); mk(3, -E - T, t, -E, t1);
     }
+  }
+  /** Colisión del muro: cuatro losas verticales que empiezan en la cara interior y suben «hasta el infinito» (sin cara superior que pisar). */
+  private wallColliders(): number[] {
+    const E = WALL_IN, T = WALL_T, Y0 = -200, Y1 = 8000;
+    return [
+      -E - T, Y0, E, E + T, Y1, E + T, -E - T, Y0, -E - T, E + T, Y1, -E,
+      E, Y0, -E - T, E + T, Y1, E + T, -E - T, Y0, -E - T, -E, Y1, E + T,
+    ];
   }
 
   private genSigns(rng: Rng) {
@@ -810,31 +899,64 @@ export class World {
       tex.anisotropy = 4;
       return new THREE.MeshBasicMaterial({ map: tex, toneMapped: false });
     });
-    const geo = new THREE.PlaneGeometry(26, 13);
+    const SW = 26, SH = 13;
     const list = [...this.shafts];
     for (let i = list.length - 1; i > 0; i--) { const k = Math.floor(rng() * (i + 1)); [list[i], list[k]] = [list[k], list[i]]; }
+    // cara de la caja (índice de bit de faces.ts) por lado: 0 = +Z, 1 = −Z, 2 = +X, 3 = −X
+    const FACE = [3, 4, 1, 2];
+    const UDIR: [number, number][] = [[1, 0], [-1, 0], [0, -1], [0, 1]]; // sentido del eje horizontal del cartel (u) en (x, z)
     list.slice(0, 22).forEach((s, i) => {
       const face = Math.floor(rng() * 4);
-      const m = new THREE.Mesh(geo, mats[i % mats.length]);
       const y = s.H * rr(rng, 0.35, 0.7);
-      const off = 0.25;
-      if (face === 0) { m.position.set(s.cx, y, s.cz + s.d / 2 + off); }
-      else if (face === 1) { m.position.set(s.cx, y, s.cz - s.d / 2 - off); m.rotation.y = Math.PI; }
-      else if (face === 2) { m.position.set(s.cx + s.w / 2 + off, y, s.cz); m.rotation.y = Math.PI / 2; }
-      else { m.position.set(s.cx - s.w / 2 - off, y, s.cz); m.rotation.y = -Math.PI / 2; }
+      const o = s.inst;
+      if (!o) return;
+      // El cartel va EXACTAMENTE sobre el plano de la fachada y a la fachada se le quita el trozo que queda detrás (agujero):
+      // no hay dos superficies coplanares ni casi coplanares compitiendo (sin z-fighting a ninguna distancia).
+      const alongX = face < 2; // el cartel se extiende en x (caras ±Z) o en z (caras ±X)
+      const cu = alongX ? s.cx : s.cz;
+      const plane = face === 0 ? o.z + o.sz / 2 : face === 1 ? o.z - o.sz / 2 : face === 2 ? o.x + o.sx / 2 : o.x - o.sx / 2;
+      const hu0 = cu - SW / 2, hu1 = cu + SW / 2, hy0 = y - SH / 2, hy1 = y + SH / 2;
+      // (u, w) de la cara: ±Z → u = x, w = y; ±X → u = y, w = z
+      const hole: Hole = alongX ? { f: FACE[face], u0: hu0, u1: hu1, w0: hy0, w1: hy1, cells: [] } : { f: FACE[face], u0: hy0, u1: hy1, w0: hu0, w1: hu1, cells: [] };
+      hole.cells = holeCells(o, hole);
+      (this.holes.get(o) ?? this.holes.set(o, []).get(o)!).push(hole);
+      // malla del cartel: cuatro vértices en coordenadas de mundo (idénticos bit a bit a los de las celdas vecinas), sin matriz
+      const ud = UDIR[face];
+      const P = (u: number, yy: number): [number, number, number] => alongX ? [u, yy, plane] : [plane, yy, u];
+      // u = 0 en el extremo "izquierdo" visto desde fuera
+      const uL = ud[0] + ud[1] > 0 ? hu0 : hu1, uR = ud[0] + ud[1] > 0 ? hu1 : hu0;
+      const corners = [P(uL, hy0), P(uR, hy0), P(uR, hy1), P(uL, hy1)];
+      const pos = new Float32Array(12), nor = new Float32Array(12);
+      corners.forEach((c, k) => { pos.set(c, k * 3); nor[k * 3] = face === 2 ? 1 : face === 3 ? -1 : 0; nor[k * 3 + 2] = face === 0 ? 1 : face === 1 ? -1 : 0; });
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+      g.setAttribute("normal", new THREE.BufferAttribute(nor, 3));
+      g.setAttribute("uv", new THREE.BufferAttribute(new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]), 2));
+      g.setIndex([0, 1, 2, 0, 2, 3]);
+      g.computeBoundingSphere();
+      const m = new THREE.Mesh(g, mats[i % mats.length]);
       m.matrixAutoUpdate = false;
-      m.updateMatrix();
       this.signs.push(m);
+      this.signPos.push(alongX ? s.cx : plane, y, alongX ? plane : s.cz);
       this.group.add(m);
+      // volumen que debe quedar libre de detalle instanciado (aires acondicionados, tuberías…) para que nada atraviese el cartel
+      const n0 = face === 0 || face === 2 ? plane - 0.05 : plane - 0.7, n1 = face === 0 || face === 2 ? plane + 0.7 : plane + 0.05;
+      this.signVols.push(alongX ? [hu0, hy0, n0, hu1, hy1, n1] : [n0, hy0, hu0, n1, hy1, hu1]);
     });
   }
+  private holes = new Map<Inst, Hole[]>();
+  private signPos: number[] = [];
+  private signVols: number[][] = [];
+  /** Mallas "solo sombra" con las caras COMPLETAS de las torres con agujero: el agujero no debe dejar pasar el sol en el mapa de sombras. */
+  private signShadow: THREE.Mesh | null = null;
 
   // ----------------------------------------------------------------- detalle cercano (instanciado, sin colisión)
   private genDetail(b: Builder) {
     const cb = b.cb, n = cb.length / 6;
     const H = (i: number, k: number) => hash2(i, k, 9091);
     const GREY: RGB = [0.62, 0.64, 0.66], DARK: RGB = [0.2, 0.21, 0.23], RUST: RGB = [0.55, 0.28, 0.16], WHITE: RGB = [0.85, 0.85, 0.82];
-    const D = { det: true } as const;
+    const D = { det: true, pc: true } as const;
+    const T0 = { det: true, pc: false } as const; // piezas finas (chapa superior del aire acondicionado, travesaños de antena): decoración sin colisión propia
     for (let i = 0; i < n; i++) {
       const o = i * 6;
       const x0 = cb[o], y0 = cb[o + 1], z0 = cb[o + 2], x1 = cb[o + 3], y1 = cb[o + 4], z1 = cb[o + 5];
@@ -846,7 +968,7 @@ export class World {
           for (let j = 0; j < k; j++) {
             const px = x0 + 1.2 + (sx - 4.4) * H(i, 2 + j), pz = z0 + 1.2 + (sz - 3.6) * H(i, 6 + j), hh = 0.9 + 0.7 * H(i, 10 + j);
             b.box(px, top, pz, px + 2.0, top + hh, pz + 1.2, { c: GREY, ...D });
-            b.box(px + 0.35, top + hh, pz + 0.2, px + 1.65, top + hh + 0.08, pz + 1.0, { c: DARK, ...D });
+            b.box(px + 0.35, top + hh, pz + 0.2, px + 1.65, top + hh + 0.08, pz + 1.0, { c: DARK, ...T0 });
           }
         }
         if (H(i, 14) < 0.3) {
@@ -857,8 +979,8 @@ export class World {
         if (H(i, 16) < 0.2) {
           const px = x0 + 1 + (sx - 2) * H(i, 17), pz = z0 + 1 + (sz - 2) * H(i, 18), hg = 6 + 10 * H(i, 19);
           b.box(px, top, pz, px + 0.14, top + hg, pz + 0.14, { c: DARK, ...D });
-          for (let k = 1; k <= 3; k++) b.box(px - 0.7, top + hg * (0.3 + 0.2 * k), pz + 0.04, px + 0.84, top + hg * (0.3 + 0.2 * k) + 0.05, pz + 0.1, { c: DARK, ...D });
-          b.box(px - 0.03, top + hg, pz - 0.03, px + 0.17, top + hg + 0.2, pz + 0.17, { em: true, c: [5, 0.2, 0.1] });
+          for (let k = 1; k <= 3; k++) b.box(px - 0.7, top + hg * (0.3 + 0.2 * k), pz + 0.04, px + 0.84, top + hg * (0.3 + 0.2 * k) + 0.05, pz + 0.1, { c: DARK, ...T0 });
+          b.box(px - 0.03, top + hg, pz - 0.03, px + 0.17, top + hg + 0.2, pz + 0.17, { em: true, pc: true, c: [5, 0.2, 0.1] });
         }
         if (H(i, 21) < 0.12 && sx > 9 && sz > 9) {
           const px = x0 + 2 + (sx - 6) * H(i, 22), pz = z0 + 2 + (sz - 6) * H(i, 23);
@@ -907,18 +1029,18 @@ export class World {
         const nl = Math.round((s + MAP_HALF) / PITCH);
         if (nl < 0 || nl > BLOCKS || Math.abs(s - lineC(nl)) < hwOf(nl) + 5.5) { pv = null; continue; }
         const px = ax === 0 ? off : s, pz = ax === 0 ? s : off;
-        b.box(px - 0.14, 0, pz - 0.14, px + 0.14, top, pz + 0.14, { c: POLE, det: true });
+        b.box(px - 0.14, 0, pz - 0.14, px + 0.14, top, pz + 0.14, { c: POLE, det: true, pc: true });
         // travesaño con dos puntos de anclaje de cable
-        if (ax === 0) b.box(px - 0.55, top - 0.45, pz - 0.05, px + 0.55, top - 0.38, pz + 0.05, { c: POLE, det: true });
-        else b.box(px - 0.05, top - 0.45, pz - 0.55, px + 0.05, top - 0.38, pz + 0.55, { c: POLE, det: true });
+        if (ax === 0) b.box(px - 0.55, top - 0.45, pz - 0.05, px + 0.55, top - 0.38, pz + 0.05, { c: POLE, det: true, pc: true });
+        else b.box(px - 0.05, top - 0.45, pz - 0.55, px + 0.05, top - 0.38, pz + 0.55, { c: POLE, det: true, pc: true });
         if (hash2(li * 131 + s, ax, 55) < 0.6) {
           const ex = ax === 0 ? px - side * 1.8 : px, ez = ax === 0 ? pz : pz - side * 1.8;
           if (ax === 0) {
-            b.box(Math.min(px, ex), top - 0.18, pz - 0.04, Math.max(px, ex), top - 0.1, pz + 0.04, { c: POLE, det: true });
-            b.box(ex - 0.3, top - 0.24, pz - 0.15, ex + 0.3, top - 0.14, pz + 0.15, { em: true, c: [3.4, 2.3, 1.1], st: 1 });
+            b.box(Math.min(px, ex), top - 0.18, pz - 0.04, Math.max(px, ex), top - 0.1, pz + 0.04, { c: POLE, det: true, pc: true });
+            b.box(ex - 0.3, top - 0.24, pz - 0.15, ex + 0.3, top - 0.14, pz + 0.15, { em: true, pc: true, c: [3.4, 2.3, 1.1], st: 1 });
           } else {
-            b.box(px - 0.04, top - 0.18, Math.min(pz, ez), px + 0.04, top - 0.1, Math.max(pz, ez), { c: POLE, det: true });
-            b.box(px - 0.15, top - 0.24, ez - 0.3, px + 0.15, top - 0.14, ez + 0.3, { em: true, c: [3.4, 2.3, 1.1], st: 1 });
+            b.box(px - 0.04, top - 0.18, Math.min(pz, ez), px + 0.04, top - 0.1, Math.max(pz, ez), { c: POLE, det: true, pc: true });
+            b.box(px - 0.15, top - 0.24, ez - 0.3, px + 0.15, top - 0.14, ez + 0.3, { em: true, pc: true, c: [3.4, 2.3, 1.1], st: 1 });
           }
           b.lamps.push(ex, 0, ez);
         }
@@ -948,6 +1070,63 @@ export class World {
     }
   }
 
+  // ----------------------------------------------------------------- sellado del límite
+  /** Qué se eliminó por tocar/cruzar el límite o por estorbar a un cartel (para auditoría). */
+  sealReport = { solid: 0, emis: 0, foli: 0, det: 0, lines: 0, lamps: 0, colliders: 0 };
+  /** Cajas sólidas grandes (>3 m) descartadas por el sellado (debería estar vacío: los edificios no llegan al muro). Solo para auditoría. */
+  sealBig: Inst[] = [];
+  /**
+   * ÚNICO punto de control del límite: nada de lo generado (cajas, emisivos, follaje, detalle, cables, resplandores, colisión) puede
+   * tocar el exterior del plano interior del muro (±WALL_IN). Todo lo que lo cruza o queda fuera se descarta; no se recorta, para no
+   * deformar patrones/colisión de objetos (farolas, coches y postes de las calles exteriores nacían sobre/dentro del muro).
+   * También despeja el detalle instanciado que quedaría delante o dentro de un cartel.
+   */
+  private seal(b: Builder) {
+    const E = WALL_IN, r = this.sealReport;
+    const inBox = (o: Inst, ext = 0) => {
+      const hx = ext || o.sx / 2, hz = ext || o.sz / 2;
+      return Math.abs(o.x) + hx <= E && Math.abs(o.z) + hz <= E;
+    };
+    const inVol = (o: Inst) => {
+      for (const v of this.signVols) {
+        if (o.x + o.sx / 2 > v[0] && o.x - o.sx / 2 < v[3] && o.y + o.sy / 2 > v[1] && o.y - o.sy / 2 < v[4] && o.z + o.sz / 2 > v[2] && o.z - o.sz / 2 < v[5]) return true;
+      }
+      return false;
+    };
+    const filt = (m: Map<number, Inst[]>, k: "solid" | "emis" | "foli" | "det", test: (o: Inst) => boolean) => {
+      m.forEach((l, key) => { const n = l.filter(test); r[k] += l.length - n.length; m.set(key, n); });
+    };
+    filt(b.solid, "solid", (o) => { const ok = inBox(o); if (!ok && (o.sx > 3 || o.sy > 3 || o.sz > 3)) this.sealBig.push(o); return ok; });
+    filt(b.emis, "emis", (o) => inBox(o));
+    filt(b.foli, "foli", (o) => inBox(o, Math.max(o.sx, o.sz))); // icosaedro escalado: el radio es la escala
+    filt(b.det, "det", (o) => inBox(o) && !inVol(o));
+    const boxes = (a: number[], k: "colliders") => {
+      const out: number[] = [];
+      for (let i = 0; i < a.length; i += 6) {
+        if (Math.max(Math.abs(a[i]), Math.abs(a[i + 3]), Math.abs(a[i + 2]), Math.abs(a[i + 5])) <= E) for (let j = 0; j < 6; j++) out.push(a[i + j]);
+        else r[k]++;
+      }
+      return out;
+    };
+    b.cb = boxes(b.cb, "colliders");
+    b.pc = boxes(b.pc, "colliders");
+    b.lines.forEach((l, key) => {
+      const out: number[] = [];
+      for (let i = 0; i < l.length; i += 6) {
+        let ok = true;
+        for (let j = 0; j < 6; j += 3) if (Math.abs(l[i + j]) > E || Math.abs(l[i + j + 2]) > E) ok = false;
+        if (ok) for (let j = 0; j < 6; j++) out.push(l[i + j]); else r.lines++;
+      }
+      b.lines.set(key, out);
+    });
+    const GL = 7.5; // semilado del resplandor de farola (cityfx: 15 m)
+    const lamps: number[] = [];
+    for (let i = 0; i < b.lamps.length; i += 3) {
+      if (Math.abs(b.lamps[i]) + GL <= E && Math.abs(b.lamps[i + 2]) + GL <= E) lamps.push(b.lamps[i], b.lamps[i + 1], b.lamps[i + 2]); else r.lamps++;
+    }
+    b.lamps = lamps;
+  }
+
   // ----------------------------------------------------------------- meshes
   private matC0!: THREE.MeshStandardMaterial; // instanciados (detalle cercano)
   private matC1!: THREE.MeshStandardMaterial;
@@ -956,51 +1135,32 @@ export class World {
   private warm: THREE.Mesh[] = [];
   ground!: THREE.Mesh;
 
-  /** Malla de un chunk con SOLO las caras visibles (máscara de maskFaces): 4 vértices por cara, atributos por vértice. */
-  private solidGeometry(list: Inst[], mask: Uint8Array): { geo: THREE.BufferGeometry; faces: number } {
+  /** Malla de un chunk con SOLO las caras visibles (máscara de maskFaces): 4 vértices por cara, atributos por vértice. Las caras con anuncio llevan agujero. */
+  private solidGeometry(list: Inst[], mask: Uint8Array, useHoles = true): { geo: THREE.BufferGeometry; faces: number } {
+    const holes = useHoles && this.holes.size ? this.holes : null;
+    const holeOf = (o: Inst, f: number): Hole | null => {
+      const hs = holes?.get(o);
+      if (!hs) return null;
+      for (const h of hs) if (h.f === f && h.cells.length) return h;
+      return null;
+    };
     let nf = 0;
-    for (let i = 0; i < list.length; i++) for (let f = 0; f < 6; f++) if (!((mask[i] >> f) & 1)) nf++;
-    const nv = nf * 4;
-    const pos = new Float32Array(nv * 3), nor = new Int8Array(nv * 3), loc = new Int8Array(nv * 4), siz = new Float32Array(nv * 3), col = new Float32Array(nv * 3);
-    const idx = nv > 65535 ? new Uint32Array(nf * 6) : new Uint16Array(nf * 6);
-    const FA = [1, 0, 0, 2, 2, 1], FS = [1, 1, -1, 1, -1, -1];
-    const CU = [0, 1, 1, 0], CV = [0, 0, 1, 1];
-    const c = [0, 0, 0], sz = [0, 0, 0], mn = [0, 0, 0], mx = [0, 0, 0], p = [0, 0, 0];
-    let v = 0, q = 0;
+    for (let i = 0; i < list.length; i++) for (let f = 0; f < 6; f++) {
+      if ((mask[i] >> f) & 1) continue;
+      const h = holes ? holeOf(list[i], f) : null;
+      nf += h ? h.cells.length / 4 : 1;
+    }
+    const buf = new FaceBuf(nf);
     for (let i = 0; i < list.length; i++) {
       const o = list[i];
-      c[0] = o.x; c[1] = o.y; c[2] = o.z; sz[0] = o.sx; sz[1] = o.sy; sz[2] = o.sz;
-      for (let k = 0; k < 3; k++) { mn[k] = c[k] - sz[k] / 2; mx[k] = c[k] + sz[k] / 2; }
       for (let f = 0; f < 6; f++) {
         if ((mask[i] >> f) & 1) continue;
-        const a = FA[f], sg = FS[f], u = (a + 1) % 3, w = (a + 2) % 3;
-        for (let k = 0; k < 4; k++) {
-          const kk = sg > 0 ? k : (4 - k) % 4; // orden inverso para caras negativas: sigue siendo antihorario visto desde fuera
-          p[a] = sg > 0 ? mx[a] : mn[a];
-          p[u] = CU[kk] ? mx[u] : mn[u];
-          p[w] = CV[kk] ? mx[w] : mn[w];
-          const o3 = v * 3, o4 = v * 4;
-          pos[o3] = p[0]; pos[o3 + 1] = p[1]; pos[o3 + 2] = p[2];
-          nor[o3 + a] = sg * 127;
-          loc[o4] = Math.round(((p[0] - c[0]) / sz[0]) * 254); loc[o4 + 1] = Math.round(((p[1] - c[1]) / sz[1]) * 254); loc[o4 + 2] = Math.round(((p[2] - c[2]) / sz[2]) * 254);
-          loc[o4 + 3] = o.st;
-          siz[o3] = o.sx; siz[o3 + 1] = o.sy; siz[o3 + 2] = o.sz;
-          col[o3] = o.r; col[o3 + 1] = o.g; col[o3 + 2] = o.b;
-          v++;
-        }
-        const b0 = v - 4;
-        idx[q++] = b0; idx[q++] = b0 + 1; idx[q++] = b0 + 2; idx[q++] = b0; idx[q++] = b0 + 2; idx[q++] = b0 + 3;
+        const h = holes ? holeOf(o, f) : null;
+        if (h) for (let k = 0; k < h.cells.length; k += 4) buf.emit(o, f, h.cells[k], h.cells[k + 1], h.cells[k + 2], h.cells[k + 3]);
+        else buf.emit(o, f);
       }
     }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
-    g.setAttribute("normal", new THREE.BufferAttribute(nor, 3, true));
-    g.setAttribute("aLoc", new THREE.BufferAttribute(loc, 4, true));
-    g.setAttribute("aSize", new THREE.BufferAttribute(siz, 3));
-    g.setAttribute("color", new THREE.BufferAttribute(col, 3));
-    g.setIndex(new THREE.BufferAttribute(idx, 1));
-    g.computeBoundingSphere();
-    return { geo: g, faces: nf };
+    return { geo: buf.geometry(), faces: nf };
   }
 
   /**
@@ -1070,7 +1230,7 @@ export class World {
     const nq = quads.length / 4, G = 0.02;
     const pos = new Float32Array(nq * 12), nor = new Int8Array(nq * 12), idx = new Uint32Array(nq * 6);
     for (let i = 0; i < nq; i++) {
-      const x0 = quads[i * 4] - G, x1 = quads[i * 4 + 1] + G, z0 = quads[i * 4 + 2] - G, z1 = quads[i * 4 + 3] + G;
+      const x0 = Math.max(-E, quads[i * 4] - G), x1 = Math.min(E, quads[i * 4 + 1] + G), z0 = Math.max(-E, quads[i * 4 + 2] - G), z1 = Math.min(E, quads[i * 4 + 3] + G); // nunca más allá de la cara interior del muro
       const o = i * 12;
       pos.set([x0, 0, z0, x0, 0, z1, x1, 0, z1, x1, 0, z0], o);
       for (let k = 0; k < 4; k++) nor[o + k * 3 + 1] = 127;
@@ -1159,6 +1319,8 @@ export class World {
       this.chunks.push(ch);
     });
     this.stats.chunks = this.chunks.length;
+    this.createWall();
+    this.createSignShadow();
     this.stats.detail = b.det.size ? [...b.det.values()].reduce((a, l) => a + l.length, 0) : 0;
     // mini-mallas que fuerzan la compilación de los shaders del anillo medio antes del primer frame (evita tirón al cruzar de anillo)
     const wg = boxGeo.clone();
@@ -1168,6 +1330,65 @@ export class World {
     const sg = this.solidGeometry([{ x: 0, y: -80, z: 0, sx: 0.01, sy: 0.01, sz: 0.01, r: 1, g: 1, b: 1, st: 0 }], new Uint8Array([0]));
     const w2 = new THREE.Mesh(sg.geo, this.matS1);
     for (const w of [w1, w2]) { w.position.set(0, -80, 0); w.frustumCulled = false; this.group.add(w); this.warm.push(w); }
+  }
+
+  // ----------------------------------------------------------------- muro: solo cara interior + cara superior
+  private wallParts: WallPart[] = [];
+  private wallVis: Uint8Array = new Uint8Array(0);
+  private createWall() {
+    const E = WALL_IN, GROUP = 4;
+    interface Item { o: Inst; f: number; u0: number; u1: number; w0: number; w1: number }
+    const groups = new Map<string, { top: boolean; items: Item[] }>();
+    const add = (key: string, top: boolean, it: Item) => { let g = groups.get(key); if (!g) { g = { top, items: [] }; groups.set(key, g); } g.items.push(it); };
+    const INNER = [4, 3, 2, 1]; // −Z, +Z, −X, +X: la cara que mira a la ciudad en cada lado (+Z, −Z, +X, −X)
+    for (const { side, k, o } of this.wallSegs) {
+      const gk = Math.floor(k / GROUP), zWall = side < 2;
+      const xlo = o.x - o.sx / 2, xhi = o.x + o.sx / 2, zlo = o.z - o.sz / 2, zhi = o.z + o.sz / 2, ylo = o.y - o.sy / 2, yhi = o.y + o.sy / 2;
+      // cara interior (u,w): lados ±Z → (x, y); lados ±X → (y, z). Se recorta a [−E, E]: la parte tras la esquina no existe.
+      if (zWall) { const a = Math.max(xlo, -E), b = Math.min(xhi, E); if (b - a > 1e-6) add(`i${side}_${gk}`, false, { o, f: INNER[side], u0: a, u1: b, w0: ylo, w1: yhi }); }
+      else { const a = Math.max(zlo, -E), b = Math.min(zhi, E); if (b - a > 1e-6) add(`i${side}_${gk}`, false, { o, f: INNER[side], u0: ylo, u1: yhi, w0: a, w1: b }); }
+      // cara superior (u,w) = (z, x). Los lados ±X solo cubren z ∈ [−E, E]: las esquinas las cubren los lados ±Z (sin solapes coplanares).
+      const zA = zWall ? zlo : Math.max(zlo, -E), zB = zWall ? zhi : Math.min(zhi, E);
+      if (zB - zA > 1e-6) add(`t${side}_${gk}`, true, { o, f: 0, u0: zA, u1: zB, w0: xlo, w1: xhi });
+    }
+    groups.forEach((g) => {
+      const buf = new FaceBuf(g.items.length);
+      let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity;
+      for (const it of g.items) {
+        buf.emit(it.o, it.f, it.u0, it.u1, it.w0, it.w1);
+        const a = FA[it.f], u = (a + 1) % 3, w = (a + 2) % 3;
+        const c = [it.o.x, it.o.y, it.o.z], z = [it.o.sx, it.o.sy, it.o.sz];
+        const pa = FS[it.f] > 0 ? c[a] + z[a] / 2 : c[a] - z[a] / 2;
+        const rng: number[][] = [[0, 0], [0, 0], [0, 0]];
+        rng[a] = [pa, pa]; rng[u] = [it.u0, it.u1]; rng[w] = [it.w0, it.w1];
+        x0 = Math.min(x0, rng[0][0]); x1 = Math.max(x1, rng[0][1]); z0 = Math.min(z0, rng[2][0]); z1 = Math.max(z1, rng[2][1]);
+      }
+      const m = new THREE.Mesh(buf.geometry(), this.matS0);
+      m.matrixAutoUpdate = false;
+      m.castShadow = !g.top && this.shadows; // la cara superior nunca proyecta sombra útil; la interior sí (sol por detrás del muro)
+      m.receiveShadow = true;
+      m.visible = !g.top;
+      m.frustumCulled = true;
+      this.group.add(m);
+      this.wallParts.push({ mesh: m, top: g.top, x0, x1, z0, z1, lod: 0 });
+    });
+    this.wallVis = new Uint8Array(this.wallParts.length);
+  }
+  private createSignShadow() {
+    if (!this.holes.size) return;
+    const list: Inst[] = [], mask: number[] = [];
+    this.holes.forEach((hs, o) => {
+      let m = 0x3f;
+      for (const h of hs) if (h.cells.length) m &= ~(1 << h.f);
+      if (m !== 0x3f) { list.push(o); mask.push(m); }
+    });
+    if (!list.length) return;
+    const { geo } = this.solidGeometry(list, Uint8Array.from(mask), false);
+    const mat = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false });
+    const m = new THREE.Mesh(geo, mat);
+    m.matrixAutoUpdate = false; m.castShadow = this.shadows; m.receiveShadow = false; m.visible = false; // solo existe durante el pase de sombras
+    this.group.add(m);
+    this.signShadow = m;
   }
   /** Tras compilar los shaders, las mallas de calentamiento dejan de dibujarse. */
   finishWarm() { for (const w of this.warm) w.visible = false; }
@@ -1266,9 +1487,25 @@ export class World {
       if (ch.det) { ch.det.visible = show && nd < cfg.detail; ch.det.renderOrder = ro; }
       if (ch.lines) ch.lines.visible = show && cfg.cables && nd < 420;
     }
+    // muro: cara interior (siempre que esté en rango de niebla) y cara superior (SOLO con la cámara por encima del plano y = WALL_H: desde abajo
+    // sería una cara trasera descartada por el rasterizador, así que apagarla no cambia ningún píxel y no hay «aparición de golpe» al subir).
+    // El frustum de la cámara lo aplica three por malla (esferas de ≤ 4 segmentos).
+    const above = cam.y > WALL_H;
+    for (const wp of this.wallParts) {
+      const dx = Math.max(wp.x0 - cam.x, 0, cam.x - wp.x1), dz = Math.max(wp.z0 - cam.z, 0, cam.z - wp.z1);
+      const d = Math.sqrt(dx * dx + dz * dz);
+      const show = d < cull && (!wp.top || above);
+      const m = wp.mesh;
+      m.visible = show;
+      if (!show) continue;
+      if (wp.lod === 0 && d > cfg.mid + 15) { wp.lod = 1; m.material = this.matS1; }
+      else if (wp.lod === 1 && d < cfg.mid - 15) { wp.lod = 0; m.material = this.matS0; }
+      m.renderOrder = d < 60 ? 0 : d < 130 ? 1 : d < 220 ? 2 : d < 350 ? 3 : d < 550 ? 4 : d < 850 ? 5 : 6;
+    }
     this.stats.visible = vis; this.stats.occluded = 0;
     this.stats.fogInvisible = fogInv; this.stats.drawnSolid = dS; this.stats.drawnEmis = dE; this.stats.drawnFoli = dF;
-    for (const s of this.signs) s.visible = Math.hypot(s.position.x - cam.x, s.position.z - cam.z) < cfg.view * 1.5;
+    const sp = this.signPos, sr = cfg.view * 1.5;
+    for (let i = 0; i < this.signs.length; i++) this.signs[i].visible = Math.hypot(sp[i * 3] - cam.x, sp[i * 3 + 2] - cam.z) < sr;
     for (const bc of this.beacons) bc.beam.visible = true;
     if (this.fx && this.fx.glow) this.fx.glow.visible = cfg.night > 0.04;
   }
@@ -1289,6 +1526,9 @@ export class World {
       if (ch.solid) ch.solid.visible = true;
       if (ch.foli) ch.foli.visible = true;
     }
+    // el muro proyecta sombra con su cara interior (sol al otro lado); las torres con cartel proyectan con la cara COMPLETA
+    for (let i = 0; i < this.wallParts.length; i++) { const wp = this.wallParts[i]; this.wallVis[i] = wp.mesh.visible ? 1 : 0; if (!wp.top) wp.mesh.visible = true; }
+    if (this.signShadow) this.signShadow.visible = true;
   }
   endShadowPass() {
     const chs = this.chunks;
@@ -1297,6 +1537,20 @@ export class World {
       if (ch.solid) ch.solid.visible = this.svis[i * 2] === 1;
       if (ch.foli) ch.foli.visible = this.svis[i * 2 + 1] === 1;
     }
+    for (let i = 0; i < this.wallParts.length; i++) this.wallParts[i].mesh.visible = this.wallVis[i] === 1;
+    if (this.signShadow) this.signShadow.visible = false;
+  }
+
+  /**
+   * Sujeción DURA al interior del muro (red de seguridad de la colisión de las losas del muro): ningún punto con radio r puede pasar del plano
+   * de la cara interior, a ninguna altura. Anula la velocidad que empuja hacia fuera. Devuelve true si tuvo que mover algo.
+   */
+  contain(p: THREE.Vector3, v: THREE.Vector3 | null, r: number): boolean {
+    const L = WALL_IN - r - 0.001;
+    let hit = false;
+    if (p.x > L) { p.x = L; if (v && v.x > 0) v.x = 0; hit = true; } else if (p.x < -L) { p.x = -L; if (v && v.x < 0) v.x = 0; hit = true; }
+    if (p.z > L) { p.z = L; if (v && v.z > 0) v.z = 0; hit = true; } else if (p.z < -L) { p.z = -L; if (v && v.z < 0) v.z = 0; hit = true; }
+    return hit;
   }
 
   /**
