@@ -3,8 +3,7 @@ import { mulberry32, hash2, vnoise, clamp } from "./rng";
 import { MAP_HALF, WALL_IN, PITCH, BLOCKS, makeConcrete, makeFoliage, makeBeamMaterial, makeEmissive } from "./materials";
 import { withAtmos } from "./atmosphere";
 import { makeTraffic, makeLampGlow } from "./cityfx";
-import { OPT } from "./opt";
-import { maskFaces, type FaceReport } from "./faces";
+import { maskFaces } from "./faces";
 
 type RGB = [number, number, number];
 interface Inst { x: number; y: number; z: number; sx: number; sy: number; sz: number; r: number; g: number; b: number; st: number }
@@ -24,11 +23,15 @@ const LH = 2.4; // altura de "nivel" (se puede subir con salto + trepa)
 /** Transmitancia de niebla bajo la cual un chunk ya no aporta píxeles: exp(-(k)²) = 0.1 % ⇒ k = √ln(1000) ≈ 2.63 (margen extra para luces HDR). */
 const FOG_CUT_K = Math.sqrt(Math.log(1000));
 /**
- * Muro perimetral. Solo existen DOS superficies suyas: la cara interior (plano en ±WALL_IN, siempre visible desde la ciudad) y la cara superior
- * (franja de WALL_T m a y = WALL_H, solo se dibuja con la cámara por encima). No hay cara exterior, ni testas, ni nada detrás: fuera del muro no existe NADA.
- * La contención es un plano vertical infinito en la cara interior (colisión + sujeción dura del jugador): no se puede subir, pisar ni cruzar a ninguna altura.
+ * Muro perimetral. Todo lo que bloquea es geometría VISIBLE y finita (colisión = lo que se dibuja; no hay plano invisible):
+ *  - cuerpo: cara interior en ±WALL_IN que sube hasta WALL_BODY (más alto que cualquier superficie pisable de la ciudad, ≈ 238 m);
+ *  - remate: voladizo de hormigón de WALL_CAP m de canto que avanza WALL_OVERHANG m hacia la ciudad (canto frontal + cara inferior);
+ *  - cara superior (a WALL_TOP): solo se dibuja con la cámara por encima.
+ * No hay cara exterior ni testas: fuera del muro no existe nada. La parte baja (0–WALL_H) conserva el hormigón y la sombra de siempre.
  */
-const WALL_T = 30, WALL_H = 95;
+const WALL_T = 30, WALL_H = 95, WALL_BODY = 260, WALL_CAP = 12, WALL_OVERHANG = 24;
+const WALL_TOP = WALL_BODY + WALL_CAP;
+export const WALL_LIMITS = { body: WALL_BODY, top: WALL_TOP, overhang: WALL_OVERHANG, thick: WALL_T };
 
 const hwOf = (i: number) => (i % 4 === 0 ? 17 : 9);
 const lineC = (i: number) => (i - BLOCKS / 2) * PITCH;
@@ -272,7 +275,7 @@ function roofDetails(b: Builder, x0: number, z0: number, x1: number, z1: number,
 export interface Chunk {
   cx: number; cz: number;
   solid: THREE.Mesh | null; emis: THREE.InstancedMesh | null; foli: THREE.InstancedMesh | null; det: THREE.InstancedMesh | null; lines: THREE.LineSegments | null;
-  lod: number; nS: number; nE: number; nF: number; // caras sólidas / emisivas / follaje (estadísticas de lo dibujado)
+  lod: number;
 }
 
 /** Trozo de muro (hasta 4 segmentos de 96 m): `top` = cara superior (solo con la cámara por encima); si no, cara interior. */
@@ -287,12 +290,11 @@ export class World {
   // colisión
   bx!: Float32Array;
   nBoxes = 0;
-  private cells: number[][] = [];
+  private cellStart!: Int32Array;
+  private cellIds!: Int32Array;
   private stamp!: Int32Array;
   private stampId = 0;
   private chunks: Chunk[] = [];
-  /** Solo lectura, para el modo debug (visibilidad por chunk, esferas, pop-in). */
-  get chunkList(): readonly Chunk[] { return this.chunks; }
   private shafts: { cx: number; cz: number; w: number; d: number; H: number; inst: Inst | null }[] = [];
   private terraces = new Map<string, { cells: { x0: number; x1: number; z0: number; z1: number; h: number }[][] }>();
   private low: boolean;
@@ -303,19 +305,7 @@ export class World {
     this.shadows = shadows;
   }
 
-  stats = {
-    chunks: 0, visible: 0, occluded: 0, boxes: 0, detail: 0, instances: 0,
-    // por frame (World.update)
-    fogInvisible: 0,                       // chunks en rango dibujados con transmitancia < 0.5 % (0 con fogCull activo)
-    drawnSolid: 0, drawnEmis: 0, drawnFoli: 0, // instancias en chunks visibles (antes del frustum culling de three)
-    fogCutDist: 0,                         // distancia de corte por niebla (m)
-  };
-  /** Informe de la poda de render y tiempos de generación (para tablas A/B y modo debug). */
-  faces: FaceReport | null = null;
-  groundQuads = 0;
-  buildMs = { gen: 0, prune: 0, meshes: 0, collision: 0, total: 0 };
-
-  genCounts = { solid: 0, emis: 0, foli: 0, det: 0, colliders: 0 };
+  stats = { chunks: 0, visible: 0 };
   fx!: { traffic: THREE.Points; glow: THREE.InstancedMesh | null };
   private sliceT = 0;
   private async slice(report?: (f: number, label: string) => void, f = 0, label = "") {
@@ -329,7 +319,6 @@ export class World {
   /** Generación determinista y PROGRESIVA: cede el hilo cada ~9 ms para que la UI/pantalla de carga siga viva. */
   async build(report?: (f: number, label: string) => void) {
     this.sliceT = performance.now();
-    const tBuild0 = this.sliceT;
     const b = new Builder();
     const rng0 = mulberry32(20241);
     const types = this.planBlocks(rng0);
@@ -352,25 +341,23 @@ export class World {
     await this.slice(report, 0.74, "Servicios urbanos");
     this.genUtilities(b);
     this.seal(b);
-    const tGen = performance.now();
-    this.buildMs.gen = tGen - tBuild0;
     await this.slice(report, 0.8, "Mallas instanciadas");
-    const cnt = (m: Map<number, Inst[]>) => { let n = 0; m.forEach((l) => (n += l.length)); return n; };
-    this.genCounts = { solid: cnt(b.solid), emis: cnt(b.emis), foli: cnt(b.foli), det: cnt(b.det), colliders: (b.cb.length + b.pc.length) / 6 + 4 };
     this.createMeshes(b);
-    this.buildMs.meshes = performance.now() - tGen - this.buildMs.prune;
     await this.slice(report, 0.88, "Colisión");
-    const tCol = performance.now();
     this.buildCollision(b.cb.concat(b.pc, this.wallColliders()));
-    this.buildMs.collision = performance.now() - tCol;
     await this.slice(report, 0.94, "Balizas");
     this.makeBeaconMeshes();
     this.fx = { traffic: makeTraffic(), glow: null };
     this.group.add(this.fx.traffic);
     if (b.lamps.length) { this.fx.glow = makeLampGlow(new Float32Array(b.lamps)); this.group.add(this.fx.glow); }
-    this.stats.boxes = this.nBoxes;
-    this.buildMs.total = performance.now() - tBuild0;
+    this.stats.chunks = this.chunks.length;
+    this.releaseBuildData();
     report?.(1, "Listo");
+  }
+
+  /** Tras construir: se sueltan los datos de generación (cajas fuente, huecos de carteles, azoteas…) para que el GC los recoja. */
+  private releaseBuildData() {
+    this.holes.clear(); this.wallSegs.length = 0; this.shafts.length = 0; this.terraces.clear(); this.signVols.length = 0;
   }
 
   // ----------------------------------------------------------------- planificación
@@ -849,7 +836,7 @@ export class World {
   /**
    * El muro se genera como datos (segmentos de 96 m idénticos a los de antes, para conservar el mismo hormigón) pero NO entra en el Builder:
    * así no recibe detalle de azotea (antenas, aires, barandillas, luces rojas), no entra en el suelo ni en la poda de caras, y solo se
-   * crean sus dos caras visibles (interior + superior) en `createWall`. Su colisión es un plano vertical infinito (ver `wallColliders`).
+   * crean sus caras visibles (interior, remate y cara superior) en `createWall`. Su colisión es la de esa misma geometría (ver `wallColliders`).
    */
   private wallSegs: { side: number; k: number; o: Inst }[] = [];
   private genBoundary() {
@@ -863,12 +850,14 @@ export class World {
       mk(0, t, E, t1, E + T); mk(1, t, -E - T, t1, -E); mk(2, E, t, E + T, t1); mk(3, -E - T, t, -E, t1);
     }
   }
-  /** Colisión del muro: cuatro losas verticales que empiezan en la cara interior y suben «hasta el infinito» (sin cara superior que pisar). */
+  /** Colisión del muro = su geometría visible: cuerpo macizo hasta WALL_BODY + voladizo (remate) encima. Nada por encima de WALL_TOP. */
   private wallColliders(): number[] {
-    const E = WALL_IN, T = WALL_T, Y0 = -200, Y1 = 8000;
+    const E = WALL_IN, T = WALL_T, Y0 = -200, B = WALL_BODY, C = WALL_TOP, O = E - WALL_OVERHANG;
     return [
-      -E - T, Y0, E, E + T, Y1, E + T, -E - T, Y0, -E - T, E + T, Y1, -E,
-      E, Y0, -E - T, E + T, Y1, E + T, -E - T, Y0, -E - T, -E, Y1, E + T,
+      -E - T, Y0, E, E + T, B, E + T, -E - T, Y0, -E - T, E + T, B, -E,
+      E, Y0, -E - T, E + T, B, E + T, -E - T, Y0, -E - T, -E, B, E + T,
+      -E - T, B, O, E + T, C, E + T, -E - T, B, -E - T, E + T, C, -O,
+      O, B, -E - T, E + T, C, E + T, -E - T, B, -E - T, -O, C, E + T,
     ];
   }
 
@@ -1072,9 +1061,7 @@ export class World {
 
   // ----------------------------------------------------------------- sellado del límite
   /** Qué se eliminó por tocar/cruzar el límite o por estorbar a un cartel (para auditoría). */
-  sealReport = { solid: 0, emis: 0, foli: 0, det: 0, lines: 0, lamps: 0, colliders: 0 };
   /** Cajas sólidas grandes (>3 m) descartadas por el sellado (debería estar vacío: los edificios no llegan al muro). Solo para auditoría. */
-  sealBig: Inst[] = [];
   /**
    * ÚNICO punto de control del límite: nada de lo generado (cajas, emisivos, follaje, detalle, cables, resplandores, colisión) puede
    * tocar el exterior del plano interior del muro (±WALL_IN). Todo lo que lo cruza o queda fuera se descarta; no se recorta, para no
@@ -1082,7 +1069,7 @@ export class World {
    * También despeja el detalle instanciado que quedaría delante o dentro de un cartel.
    */
   private seal(b: Builder) {
-    const E = WALL_IN, r = this.sealReport;
+    const E = WALL_IN, r = { solid: 0, emis: 0, foli: 0, det: 0, lines: 0, lamps: 0, colliders: 0 };
     const inBox = (o: Inst, ext = 0) => {
       const hx = ext || o.sx / 2, hz = ext || o.sz / 2;
       return Math.abs(o.x) + hx <= E && Math.abs(o.z) + hz <= E;
@@ -1096,7 +1083,7 @@ export class World {
     const filt = (m: Map<number, Inst[]>, k: "solid" | "emis" | "foli" | "det", test: (o: Inst) => boolean) => {
       m.forEach((l, key) => { const n = l.filter(test); r[k] += l.length - n.length; m.set(key, n); });
     };
-    filt(b.solid, "solid", (o) => { const ok = inBox(o); if (!ok && (o.sx > 3 || o.sy > 3 || o.sz > 3)) this.sealBig.push(o); return ok; });
+    filt(b.solid, "solid", (o) => inBox(o));
     filt(b.emis, "emis", (o) => inBox(o));
     filt(b.foli, "foli", (o) => inBox(o, Math.max(o.sx, o.sz))); // icosaedro escalado: el radio es la escala
     filt(b.det, "det", (o) => inBox(o) && !inVol(o));
@@ -1245,7 +1232,6 @@ export class World {
     this.ground.matrixAutoUpdate = false;
     this.ground.receiveShadow = true;
     this.ground.renderOrder = 10; // después de toda la ciudad (early-Z), antes del cielo
-    this.groundQuads = nq;
     this.group.add(this.ground);
   }
 
@@ -1261,7 +1247,6 @@ export class World {
     const lineMat = withAtmos(new THREE.LineBasicMaterial({ color: 0x0c0d0f }));
     // caras visibles por caja (la colisión NO se toca)
     const fm = maskFaces(b.solid);
-    this.faces = fm.report; this.buildMs.prune = fm.report.ms;
     this.buildGround(b.solid, makeConcrete(this.low, true));
     const make = (geo: THREE.BufferGeometry, mat: THREE.Material, list: Inst[], shadow: boolean) => {
       const n = list.length;
@@ -1287,7 +1272,6 @@ export class World {
       mesh.matrixAutoUpdate = false;
       mesh.castShadow = shadow && this.shadows;
       mesh.receiveShadow = true;
-      this.stats.instances += n;
       return mesh;
     };
     const keys = new Set<number>([...fm.map.keys(), ...b.emis.keys(), ...b.foli.keys(), ...b.det.keys(), ...b.lines.keys()]);
@@ -1295,17 +1279,17 @@ export class World {
       const sm = fm.map.get(key), e = b.emis.get(key), f = b.foli.get(key), d = b.det.get(key), ln = b.lines.get(key);
       const ix = key % NCH, iz = Math.floor(key / NCH);
       const cx = CH_ORG + (ix + 0.5) * CH, cz = CH_ORG + (iz + 0.5) * CH;
-      const ch: Chunk = { cx, cz, solid: null, emis: null, foli: null, det: null, lines: null, lod: 0, nS: 0, nE: 0, nF: 0 };
+      const ch: Chunk = { cx, cz, solid: null, emis: null, foli: null, det: null, lines: null, lod: 0 };
       if (sm && sm.list.length) {
         const { geo, faces } = this.solidGeometry(sm.list, sm.mask);
         if (faces > 0) {
           const m = new THREE.Mesh(geo, this.matS0);
           m.matrixAutoUpdate = false; m.castShadow = this.shadows; m.receiveShadow = true;
-          ch.solid = m; ch.nS = faces; this.stats.instances += sm.list.length; this.group.add(m);
+          ch.solid = m; this.group.add(m);
         }
       }
-      if (e && e.length) { ch.emis = make(boxGeo, matE, e, false); ch.emis.receiveShadow = false; ch.nE = e.length; this.group.add(ch.emis); }
-      if (f && f.length) { ch.foli = make(icoGeo, matF, f, true); ch.nF = f.length; this.group.add(ch.foli); }
+      if (e && e.length) { ch.emis = make(boxGeo, matE, e, false); ch.emis.receiveShadow = false; this.group.add(ch.emis); }
+      if (f && f.length) { ch.foli = make(icoGeo, matF, f, true); this.group.add(ch.foli); }
       if (d && d.length) { ch.det = make(boxGeo, this.matC0, d, false); this.group.add(ch.det); }
       if (ln && ln.length) {
         const g = new THREE.BufferGeometry();
@@ -1313,15 +1297,12 @@ export class World {
         ch.lines = new THREE.LineSegments(g, lineMat);
         ch.lines.matrixAutoUpdate = false;
         g.computeBoundingSphere();
-        this.stats.instances += ln.length / 6;
         this.group.add(ch.lines);
       }
       this.chunks.push(ch);
     });
-    this.stats.chunks = this.chunks.length;
     this.createWall();
     this.createSignShadow();
-    this.stats.detail = b.det.size ? [...b.det.values()].reduce((a, l) => a + l.length, 0) : 0;
     // mini-mallas que fuerzan la compilación de los shaders del anillo medio antes del primer frame (evita tirón al cruzar de anillo)
     const wg = boxGeo.clone();
     wg.setAttribute("aStyle", new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
@@ -1332,24 +1313,48 @@ export class World {
     for (const w of [w1, w2]) { w.position.set(0, -80, 0); w.frustumCulled = false; this.group.add(w); this.warm.push(w); }
   }
 
-  // ----------------------------------------------------------------- muro: solo cara interior + cara superior
+  // ----------------------------------------------------------------- muro: cara interior + remate (voladizo) + cara superior
   private wallParts: WallPart[] = [];
   private wallVis: Uint8Array = new Uint8Array(0);
   private createWall() {
-    const E = WALL_IN, GROUP = 4;
+    const E = WALL_IN, O = E - WALL_OVERHANG, GROUP = 4;
     interface Item { o: Inst; f: number; u0: number; u1: number; w0: number; w1: number }
-    const groups = new Map<string, { top: boolean; items: Item[] }>();
-    const add = (key: string, top: boolean, it: Item) => { let g = groups.get(key); if (!g) { g = { top, items: [] }; groups.set(key, g); } g.items.push(it); };
+    type Kind = "low" | "up" | "cap" | "top";
+    const groups = new Map<string, { kind: Kind; items: Item[] }>();
+    const add = (key: string, kind: Kind, it: Item) => { let g = groups.get(key); if (!g) { g = { kind, items: [] }; groups.set(key, g); } g.items.push(it); };
     const INNER = [4, 3, 2, 1]; // −Z, +Z, −X, +X: la cara que mira a la ciudad en cada lado (+Z, −Z, +X, −X)
+    const SG = [1, -1, 1, -1];  // signo del lado (+Z, −Z, +X, −X)
+    const clip = (a: number, b: number, lo: number, hi: number): [number, number] | null => { const x = Math.max(a, lo), y = Math.min(b, hi); return y - x > 1e-6 ? [x, y] : null; };
     for (const { side, k, o } of this.wallSegs) {
-      const gk = Math.floor(k / GROUP), zWall = side < 2;
-      const xlo = o.x - o.sx / 2, xhi = o.x + o.sx / 2, zlo = o.z - o.sz / 2, zhi = o.z + o.sz / 2, ylo = o.y - o.sy / 2, yhi = o.y + o.sy / 2;
+      const gk = Math.floor(k / GROUP), zWall = side < 2, sg = SG[side];
+      const lo = zWall ? o.x - o.sx / 2 : o.z - o.sz / 2, hi = zWall ? o.x + o.sx / 2 : o.z + o.sz / 2; // tramo a lo largo del muro
       // cara interior (u,w): lados ±Z → (x, y); lados ±X → (y, z). Se recorta a [−E, E]: la parte tras la esquina no existe.
-      if (zWall) { const a = Math.max(xlo, -E), b = Math.min(xhi, E); if (b - a > 1e-6) add(`i${side}_${gk}`, false, { o, f: INNER[side], u0: a, u1: b, w0: ylo, w1: yhi }); }
-      else { const a = Math.max(zlo, -E), b = Math.min(zhi, E); if (b - a > 1e-6) add(`i${side}_${gk}`, false, { o, f: INNER[side], u0: ylo, u1: yhi, w0: a, w1: b }); }
-      // cara superior (u,w) = (z, x). Los lados ±X solo cubren z ∈ [−E, E]: las esquinas las cubren los lados ±Z (sin solapes coplanares).
-      const zA = zWall ? zlo : Math.max(zlo, -E), zB = zWall ? zhi : Math.min(zhi, E);
-      if (zB - zA > 1e-6) add(`t${side}_${gk}`, true, { o, f: 0, u0: zA, u1: zB, w0: xlo, w1: xhi });
+      // Tres losas de WALL_H apiladas con las MISMAS dimensiones (mismo hormigón/tinte); la última se corta en WALL_BODY. Solo la baja proyecta sombra.
+      const ci = clip(lo, hi, -E, E);
+      if (ci) for (let t = 0; t * WALL_H < WALL_BODY; t++) {
+        const ot: Inst = t === 0 ? o : { ...o, y: o.y + t * WALL_H };
+        const y0 = t * WALL_H, y1 = Math.min(WALL_BODY, y0 + WALL_H);
+        add(`${t === 0 ? "l" : "u"}${side}_${gk}`, t === 0 ? "low" : "up", zWall ? { o: ot, f: INNER[side], u0: ci[0], u1: ci[1], w0: y0, w1: y1 } : { o: ot, f: INNER[side], u0: y0, u1: y1, w0: ci[0], w1: ci[1] });
+      }
+      // remate: caja [E−OVERHANG, E+T] × [WALL_BODY, WALL_TOP]. Lados ±X solo en |z| ≤ E−OVERHANG (las esquinas las cubren los lados ±Z: sin solapes coplanares).
+      const cl = zWall ? [lo, hi] : clip(lo, hi, -O, O);
+      if (!cl) continue;
+      const nLo = sg > 0 ? O : -(E + WALL_T), nHi = sg > 0 ? E + WALL_T : -O; // extensión del remate en la normal del lado
+      const cx = zWall ? (cl[0] + cl[1]) / 2 : (nLo + nHi) / 2, cz = zWall ? (nLo + nHi) / 2 : (cl[0] + cl[1]) / 2;
+      const cap: Inst = { x: cx, y: WALL_BODY + WALL_CAP / 2, z: cz, sx: zWall ? cl[1] - cl[0] : nHi - nLo, sy: WALL_CAP, sz: zWall ? nHi - nLo : cl[1] - cl[0], r: 0.5, g: 0.5, b: 0.52, st: 0 };
+      const fy0 = WALL_BODY, fy1 = WALL_TOP;
+      // canto frontal (mira a la ciudad), en el plano ±O; en los lados ±Z solo entre las esquinas del hueco
+      const fl = zWall ? clip(cl[0], cl[1], -O, O) : cl;
+      if (fl) {
+        if (zWall) add(`c${side}_${gk}`, "cap", { o: cap, f: INNER[side], u0: fl[0], u1: fl[1], w0: fy0, w1: fy1 });
+        else add(`c${side}_${gk}`, "cap", { o: cap, f: INNER[side], u0: fy0, u1: fy1, w0: fl[0], w1: fl[1] });
+      }
+      // cara inferior (−Y, (u,w) = (z,x)): la franja visible entre el canto y el plano del muro
+      const nA = sg > 0 ? O : -E, nB = sg > 0 ? E : -O;
+      const ul = zWall ? clip(lo, hi, -E, E) : cl;
+      if (ul) add(`c${side}_${gk}`, "cap", zWall ? { o: cap, f: 5, u0: nA, u1: nB, w0: ul[0], w1: ul[1] } : { o: cap, f: 5, u0: ul[0], u1: ul[1], w0: nA, w1: nB });
+      // cara superior (+Y): solo con la cámara por encima de WALL_TOP
+      add(`t${side}_${gk}`, "top", zWall ? { o: cap, f: 0, u0: nLo, u1: nHi, w0: cl[0], w1: cl[1] } : { o: cap, f: 0, u0: cl[0], u1: cl[1], w0: nLo, w1: nHi });
     }
     groups.forEach((g) => {
       const buf = new FaceBuf(g.items.length);
@@ -1365,12 +1370,12 @@ export class World {
       }
       const m = new THREE.Mesh(buf.geometry(), this.matS0);
       m.matrixAutoUpdate = false;
-      m.castShadow = !g.top && this.shadows; // la cara superior nunca proyecta sombra útil; la interior sí (sol por detrás del muro)
+      m.castShadow = g.kind === "low" && this.shadows; // solo la parte baja proyecta sombra (sol por detrás del muro); lo demás no añade ni quita ninguna sombra
       m.receiveShadow = true;
-      m.visible = !g.top;
+      m.visible = g.kind !== "top";
       m.frustumCulled = true;
       this.group.add(m);
-      this.wallParts.push({ mesh: m, top: g.top, x0, x1, z0, z1, lod: 0 });
+      this.wallParts.push({ mesh: m, top: g.kind === "top", x0, x1, z0, z1, lod: 0 });
     });
     this.wallVis = new Uint8Array(this.wallParts.length);
   }
@@ -1394,20 +1399,28 @@ export class World {
   finishWarm() { for (const w of this.warm) w.visible = false; }
 
   // ----------------------------------------------------------------- colisión
+  /** Hash espacial en formato CSR (dos Int32Array: sin arrays por celda, sin GC y con acceso contiguo). */
   private buildCollision(cb: number[]) {
     this.nBoxes = cb.length / 6;
-    this.bx = new Float32Array(cb);
+    const bx = this.bx = new Float32Array(cb);
     this.stamp = new Int32Array(this.nBoxes);
-    this.cells = new Array(C_N * C_N);
-    for (let i = 0; i < this.cells.length; i++) this.cells[i] = [];
-    for (let id = 0; id < this.nBoxes; id++) {
+    const range = (id: number) => {
       const o = id * 6;
-      const cx0 = clamp(Math.floor((this.bx[o] - C_ORG) / CS), 0, C_N - 1);
-      const cx1 = clamp(Math.floor((this.bx[o + 3] - C_ORG) / CS), 0, C_N - 1);
-      const cz0 = clamp(Math.floor((this.bx[o + 2] - C_ORG) / CS), 0, C_N - 1);
-      const cz1 = clamp(Math.floor((this.bx[o + 5] - C_ORG) / CS), 0, C_N - 1);
-      for (let cz = cz0; cz <= cz1; cz++) for (let cx = cx0; cx <= cx1; cx++) this.cells[cz * C_N + cx].push(id);
+      return [clamp(Math.floor((bx[o] - C_ORG) / CS), 0, C_N - 1), clamp(Math.floor((bx[o + 3] - C_ORG) / CS), 0, C_N - 1),
+        clamp(Math.floor((bx[o + 2] - C_ORG) / CS), 0, C_N - 1), clamp(Math.floor((bx[o + 5] - C_ORG) / CS), 0, C_N - 1)];
+    };
+    const start = new Int32Array(C_N * C_N + 1);
+    for (let id = 0; id < this.nBoxes; id++) {
+      const [x0, x1, z0, z1] = range(id);
+      for (let cz = z0; cz <= z1; cz++) for (let cx = x0; cx <= x1; cx++) start[cz * C_N + cx + 1]++;
     }
+    for (let i = 0; i < C_N * C_N; i++) start[i + 1] += start[i];
+    const ids = new Int32Array(start[C_N * C_N]), fill = start.slice(0, C_N * C_N);
+    for (let id = 0; id < this.nBoxes; id++) {
+      const [x0, x1, z0, z1] = range(id);
+      for (let cz = z0; cz <= z1; cz++) for (let cx = x0; cx <= x1; cx++) ids[fill[cz * C_N + cx]++] = id;
+    }
+    this.cellStart = start; this.cellIds = ids;
   }
 
   /** Devuelve ids de cajas que se solapan (estrictamente) con el AABB. */
@@ -1418,14 +1431,14 @@ export class World {
     const cx1 = clamp(Math.floor((maxX - C_ORG) / CS), 0, C_N - 1);
     const cz0 = clamp(Math.floor((minZ - C_ORG) / CS), 0, C_N - 1);
     const cz1 = clamp(Math.floor((maxZ - C_ORG) / CS), 0, C_N - 1);
-    const bx = this.bx;
+    const bx = this.bx, start = this.cellStart, ids = this.cellIds, stamp = this.stamp, sid = this.stampId;
     for (let cz = cz0; cz <= cz1; cz++) {
       for (let cx = cx0; cx <= cx1; cx++) {
-        const cell = this.cells[cz * C_N + cx];
-        for (let k = 0; k < cell.length; k++) {
-          const id = cell[k];
-          if (this.stamp[id] === this.stampId) continue;
-          this.stamp[id] = this.stampId;
+        const c = cz * C_N + cx;
+        for (let k = start[c], e = start[c + 1]; k < e; k++) {
+          const id = ids[k];
+          if (stamp[id] === sid) continue;
+          stamp[id] = sid;
           const o = id * 6;
           if (bx[o] < maxX && bx[o + 3] > minX && bx[o + 1] < maxY && bx[o + 4] > minY && bx[o + 2] < maxZ && bx[o + 5] > minZ) out.push(id);
         }
@@ -1445,39 +1458,36 @@ export class World {
       bc.mat = makeBeamMaterial(new THREE.Color(1.0, 0.55, 0.15));
       bc.beam = new THREE.Mesh(geo, bc.mat);
       bc.beam.position.set(bc.pos.x, bc.pos.y + 350, bc.pos.z);
-      bc.beam.frustumCulled = false;
       bc.beam.renderOrder = 5;
       this.group.add(bc.beam);
     }
   }
 
   // ----------------------------------------------------------------- por frame
+  private lastCam = new THREE.Vector3(1e9, 0, 0);
+  private lastKey = "";
   /**
    * Visibilidad por chunk, SIN oclusión: un chunk se dibuja si alguna parte suya puede ser visible (rango de niebla + frustum de three
-   * sobre la esfera real de su malla). Antes un mapa de alturas de 6 m lo ocultaba tras otras torres aunque asomaran coronas, antenas,
-   * viaductos o partes de cajas que sobresalen del chunk → desaparecían. En su lugar los chunks se ordenan por ANILLOS de distancia
-   * (renderOrder cerca→lejos) para que el early-Z de la GPU descarte el relleno de lo tapado sin riesgo de errores.
-   * Cero asignaciones: solo recorre el array de chunks y escribe flags.
+   * sobre la esfera real de su malla). Los chunks se ordenan por ANILLOS de distancia (renderOrder cerca→lejos) para que el early-Z
+   * de la GPU descarte el relleno de lo tapado. Cero asignaciones; si la cámara apenas se movió (< 0,5 m) y nada cambió, no se recalcula.
    */
-  update(cam: THREE.Vector3, cfg: { view: number; mid: number; detail: number; cables: boolean; night: number; fogDen?: number }) {
-    const oldCull = cfg.view * 1.55 + 130;
-    // Distancia a la que la niebla FogExp2 deja < 0.1 % de transmitancia: T(d) = exp(-(ρ·d)²) ⇒ d = 2.63/ρ. La niebla de altura solo
-    // añade opacidad, así que ignorarla es conservador.
-    const fogDen = cfg.fogDen ?? 0;
-    const cutD = OPT.fogCull && fogDen > 0 ? FOG_CUT_K / fogDen : Infinity;
-    const cull = Math.min(oldCull, cutD);
-    const fogRef = fogDen > 0 ? FOG_CUT_K / fogDen : Infinity;
-    this.stats.fogCutDist = cutD === Infinity ? fogRef : cutD;
+  update(cam: THREE.Vector3, cfg: { view: number; mid: number; detail: number; cables: boolean; night: number; fogDen: number }) {
+    const night = cfg.night > 0.04;
+    const key = `${cfg.view}|${cfg.mid}|${cfg.detail}|${cfg.cables}|${night}|${cfg.fogDen.toFixed(6)}|${cam.y > WALL_TOP}`;
+    if (key === this.lastKey && cam.distanceToSquared(this.lastCam) < 0.25) return;
+    this.lastKey = key; this.lastCam.copy(cam);
+    // Distancia a la que la niebla FogExp2 deja < 0.1 % de transmitancia: T(d) = exp(-(ρ·d)²) ⇒ d = 2.63/ρ (la niebla de altura solo añade opacidad)
+    const cull = Math.min(cfg.view * 1.55 + 130, cfg.fogDen > 0 ? FOG_CUT_K / cfg.fogDen : Infinity);
     const chs = this.chunks, n = chs.length;
-    let vis = 0, fogInv = 0, dS = 0, dE = 0, dF = 0;
+    let vis = 0;
     for (let i = 0; i < n; i++) {
       const ch = chs[i];
       const dx = ch.cx - cam.x, dz = ch.cz - cam.z;
       const dc = Math.sqrt(dx * dx + dz * dz);
       const nd = Math.max(0, dc - 85);          // distancia mínima al cuadrado del chunk (LOD / detalle)
-      const ndCull = Math.max(0, dc - 140);     // + holgura de cajas que sobresalen del chunk (muro 96 m, losas, viaductos)
+      const ndCull = Math.max(0, dc - 140);     // + holgura de cajas que sobresalen del chunk (losas, viaductos)
       const show = ndCull < cull;
-      if (show) { vis++; dS += ch.nS; dE += ch.nE; if (nd < cfg.view * 1.1) dF += ch.nF; if (nd >= fogRef) fogInv++; }
+      if (show) vis++;
       if (ch.lod === 0 && nd > cfg.mid + 15) { ch.lod = 1; if (ch.solid) ch.solid.material = this.matS1; if (ch.det) ch.det.material = this.matC1; }
       else if (ch.lod === 1 && nd < cfg.mid - 15) { ch.lod = 0; if (ch.solid) ch.solid.material = this.matS0; if (ch.det) ch.det.material = this.matC0; }
       const ro = nd < 60 ? 0 : nd < 130 ? 1 : nd < 220 ? 2 : nd < 350 ? 3 : nd < 550 ? 4 : nd < 850 ? 5 : 6;
@@ -1487,10 +1497,9 @@ export class World {
       if (ch.det) { ch.det.visible = show && nd < cfg.detail; ch.det.renderOrder = ro; }
       if (ch.lines) ch.lines.visible = show && cfg.cables && nd < 420;
     }
-    // muro: cara interior (siempre que esté en rango de niebla) y cara superior (SOLO con la cámara por encima del plano y = WALL_H: desde abajo
-    // sería una cara trasera descartada por el rasterizador, así que apagarla no cambia ningún píxel y no hay «aparición de golpe» al subir).
-    // El frustum de la cámara lo aplica three por malla (esferas de ≤ 4 segmentos).
-    const above = cam.y > WALL_H;
+    // muro: cara interior, remate y parte alta (siempre que estén en rango de niebla) y cara superior (SOLO con la cámara por encima del remate:
+    // desde abajo sería una cara trasera descartada por el rasterizador, así que apagarla no cambia ningún píxel).
+    const above = cam.y > WALL_TOP;
     for (const wp of this.wallParts) {
       const dx = Math.max(wp.x0 - cam.x, 0, cam.x - wp.x1), dz = Math.max(wp.z0 - cam.z, 0, cam.z - wp.z1);
       const d = Math.sqrt(dx * dx + dz * dz);
@@ -1502,12 +1511,12 @@ export class World {
       else if (wp.lod === 1 && d < cfg.mid - 15) { wp.lod = 0; m.material = this.matS0; }
       m.renderOrder = d < 60 ? 0 : d < 130 ? 1 : d < 220 ? 2 : d < 350 ? 3 : d < 550 ? 4 : d < 850 ? 5 : 6;
     }
-    this.stats.visible = vis; this.stats.occluded = 0;
-    this.stats.fogInvisible = fogInv; this.stats.drawnSolid = dS; this.stats.drawnEmis = dE; this.stats.drawnFoli = dF;
+    this.stats.visible = vis;
     const sp = this.signPos, sr = cfg.view * 1.5;
     for (let i = 0; i < this.signs.length; i++) this.signs[i].visible = Math.hypot(sp[i * 3] - cam.x, sp[i * 3 + 2] - cam.z) < sr;
-    for (const bc of this.beacons) bc.beam.visible = true;
-    if (this.fx && this.fx.glow) this.fx.glow.visible = cfg.night > 0.04;
+    // los haces de los miradores (cilindros de 700 m) solo se dibujan dentro del rango de niebla
+    for (const bc of this.beacons) bc.beam.visible = Math.hypot(bc.pos.x - cam.x, bc.pos.z - cam.z) < cull + 60;
+    if (this.fx && this.fx.glow) this.fx.glow.visible = night;
   }
 
   // ----------------------------------------------------------------- pase de sombras
@@ -1526,8 +1535,8 @@ export class World {
       if (ch.solid) ch.solid.visible = true;
       if (ch.foli) ch.foli.visible = true;
     }
-    // el muro proyecta sombra con su cara interior (sol al otro lado); las torres con cartel proyectan con la cara COMPLETA
-    for (let i = 0; i < this.wallParts.length; i++) { const wp = this.wallParts[i]; this.wallVis[i] = wp.mesh.visible ? 1 : 0; if (!wp.top) wp.mesh.visible = true; }
+    // la parte baja del muro proyecta sombra con su cara interior (sol al otro lado); las torres con cartel proyectan con la cara COMPLETA
+    for (let i = 0; i < this.wallParts.length; i++) { const wp = this.wallParts[i]; this.wallVis[i] = wp.mesh.visible ? 1 : 0; if (wp.mesh.castShadow) wp.mesh.visible = true; }
     if (this.signShadow) this.signShadow.visible = true;
   }
   endShadowPass() {
@@ -1542,16 +1551,21 @@ export class World {
   }
 
   /**
-   * Sujeción DURA al interior del muro (red de seguridad de la colisión de las losas del muro): ningún punto con radio r puede pasar del plano
-   * de la cara interior, a ninguna altura. Anula la velocidad que empuja hacia fuera. Devuelve true si tuvo que mover algo.
+   * Red de seguridad contra el «tunneling» a la altura del muro: el cuerpo y el remate ya bloquean con su colisión real; esto solo recoloca
+   * al punto (radio r) si algún paso numérico lo dejara dentro. Solo actúa por debajo de WALL_TOP (donde existe geometría): por encima
+   * del remate no hay nada, y nada pisable llega tan alto. Devuelve true si tuvo que mover algo.
    */
   contain(p: THREE.Vector3, v: THREE.Vector3 | null, r: number): boolean {
+    if (p.y > WALL_TOP) return false;
     const L = WALL_IN - r - 0.001;
     let hit = false;
     if (p.x > L) { p.x = L; if (v && v.x > 0) v.x = 0; hit = true; } else if (p.x < -L) { p.x = -L; if (v && v.x < 0) v.x = 0; hit = true; }
     if (p.z > L) { p.z = L; if (v && v.z > 0) v.z = 0; hit = true; } else if (p.z < -L) { p.z = -L; if (v && v.z < 0) v.z = 0; hit = true; }
     return hit;
   }
+
+  /** ¿Fuera del recinto del muro? (no debería ocurrir: solo se usa como último recurso para devolver al jugador a un punto seguro). */
+  outside(p: THREE.Vector3): boolean { return Math.abs(p.x) > WALL_IN || Math.abs(p.z) > WALL_IN; }
 
   /**
    * Aparta la cámara de cualquier sólido: el near plane (0.15 m) con FOV/aspecto altos recorta una esfera de ~0.3-0.45 m alrededor del ojo;

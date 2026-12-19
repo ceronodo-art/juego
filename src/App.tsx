@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Engine, HudData, Quality, BenchReport } from "./game/engine";
+import type { Engine, HudData, Quality } from "./game/engine";
 import type { PerfStats } from "./game/perf";
 import type { TouchControls } from "./touch/controls";
 import ControlsPanel from "./components/ControlsPanel";
@@ -89,7 +89,6 @@ export default function App() {
   const [prog, setProg] = useState({ f: 0, label: "" });
   const [perfOn, setPerfOn] = useState(false);
   const [perf, setPerf] = useState<PerfStats | null>(null);
-  const [bench, setBench] = useState<BenchReport | "running" | null>(null);
   const [hud, setHud] = useState<HudData | null>(null);
   const [toast, setToast] = useState<{ title: string; sub?: string; id: number } | null>(null);
   const [help, setHelp] = useState(true);
@@ -120,7 +119,7 @@ export default function App() {
       });
       let lastP = 0;
       await eng.init((f, label) => { const n = performance.now(); if (n - lastP > 60 || f >= 1) { lastP = n; setProg({ f, label }); } });
-      (window as unknown as { __game?: Engine }).__game = eng;
+      if (import.meta.env.DEV) (window as unknown as { __game?: Engine }).__game = eng; // solo desarrollo: depuración desde la consola
       engineRef.current = eng;
       eng.start();
       setEngineOn(true);
@@ -212,13 +211,6 @@ export default function App() {
 
   useEffect(() => () => { engineRef.current?.dispose(); engineRef.current = null; }, []);
 
-  const runBench = useCallback(async () => {
-    const e = engineRef.current;
-    if (!e) return;
-    setBench("running");
-    const r = await e.benchmark(20, true);
-    setBench(r);
-  }, []);
   const showHud = phase === "playing" || phase === "paused";
   const speedKmh = hud ? Math.round(hud.speed * 3.6) : 0;
 
@@ -245,7 +237,7 @@ export default function App() {
             <div className="text-white/50">Miradores</div>
             <div className="text-3xl font-black leading-none text-[#ff6a2b]">{hud.found}<span className="text-white/40">/{hud.total}</span></div>
             <div className="mt-2 text-white/60">{hud.envName}</div>
-            <div className="mt-1 text-[10px] text-white/35">{Math.round(hud.fps)} fps · res {Math.round(hud.res * 100)}% · calidad {hud.step === 0 ? "máx" : `−${hud.step}`} · vol {Math.round(hud.volume * 100)}%</div>
+            <div className="mt-1 text-[10px] text-white/35">{Math.round(hud.fps)} fps · vol {Math.round(hud.volume * 100)}%</div>
           </div>
 
           <div className="pointer-events-none absolute bottom-[max(1.5rem,env(safe-area-inset-bottom))] left-[max(1.5rem,env(safe-area-inset-left))]">
@@ -357,33 +349,13 @@ export default function App() {
       )}
       {/* ---------------- Panel de rendimiento (F3) ---------------- */}
       {perfOn && perf && (
-        <div className="pointer-events-none absolute left-3 top-3 w-[300px] border border-white/20 bg-black/65 p-2 text-[10.5px] leading-[1.45] tabular-nums text-white/85">
-          <div className="mb-1 text-[#ff9a3c]">RENDIMIENTO · {perf.renderer.slice(0, 34)}</div>
-          <div>fps {perf.fps.toFixed(0)} · frame p50 {perf.ft50.toFixed(1)} · p95 {perf.ft95.toFixed(1)} · p99 {perf.ft99.toFixed(1)} ms</div>
-          <div>CPU hilo principal p50 {perf.cpu50.toFixed(2)} · p95 {perf.cpu95.toFixed(2)} ms</div>
-          <div>GPU {perf.gpuSupported ? `${perf.gpuMs.toFixed(2)} ms (timer query)` : "n/d (sin EXT_disjoint_timer_query)"}</div>
-          <div>draw calls {perf.calls.toFixed(0)} · tris {(perf.tris / 1000).toFixed(0)}k · subida {perf.uploadKB.toFixed(2)} KB/frame</div>
-          <div>chunks {perf.chunksVisible}/{perf.chunksTotal} (ocultos {perf.chunksOccluded}) · sombras redibujadas {perf.shadowUpdates}</div>
-          <div>res {Math.round(perf.res * 100)}% · escalón {perf.step} · geom {perf.geoms} · tex {perf.textures} · prog {perf.programs}</div>
-          <div>heap JS {perf.heapMB ? perf.heapMB.toFixed(0) + " MB" : "n/d"} · WebGPU {perf.webgpu ? "disponible (no usado)" : "no"}</div>
-        </div>
-      )}
-      {(phase === "ready" || phase === "paused") && !editing && (
-        <div className="absolute right-4 top-4 z-10 flex flex-col items-end gap-2 text-xs">
-          <button onClick={(e) => { e.stopPropagation(); runBench(); }} disabled={bench === "running"} className="border border-white/40 bg-black/50 px-2 py-1 text-[10px] uppercase tracking-widest hover:bg-white/10 disabled:opacity-50 sm:px-3 sm:text-xs">
-            {bench === "running" ? "Benchmark en curso (20 s)…" : "Benchmark determinista 20 s"}
-          </button>
-          {bench && bench !== "running" && (
-            <div onClick={(e) => e.stopPropagation()} className="w-[340px] border border-white/25 bg-black/75 p-2 text-[10.5px] leading-[1.5] tabular-nums">
-              <div className="text-[#ff9a3c]">RESULTADO · {bench.renderer.slice(0, 30)}</div>
-              <div>{bench.frames} frames · {bench.fpsAvg.toFixed(1)} fps medios</div>
-              <div>frame p50 {bench.ft50.toFixed(1)} · p95 {bench.ft95.toFixed(1)} · p99 {bench.ft99.toFixed(1)} ms</div>
-              <div>CPU p50 {bench.cpu50.toFixed(2)} · p95 {bench.cpu95.toFixed(2)} ms · GPU {bench.gpuSupported ? bench.gpuMs.toFixed(2) + " ms" : "n/d"}</div>
-              <div>draw calls {bench.calls.toFixed(0)} (máx {bench.callsMax}) · tris {(bench.tris / 1000).toFixed(0)}k</div>
-              <div>subida CPU→GPU {bench.uploadKB.toFixed(2)} KB/frame · sombras redibujadas {bench.shadowUpdates}</div>
-              <div>heap {bench.heapMB.toFixed(0)} MB (Δ {bench.heapGrowMB.toFixed(1)} MB) · res final {Math.round(bench.res * 100)}%</div>
-            </div>
-          )}
+        <div className="pointer-events-none absolute left-3 top-3 w-[290px] border border-white/20 bg-black/65 p-2 text-[10.5px] leading-[1.45] tabular-nums text-white/85">
+          <div className="mb-1 text-[#ff9a3c]">RENDIMIENTO</div>
+          <div>fps {perf.fps.toFixed(0)} · frame p95 {perf.ft95.toFixed(1)} ms</div>
+          <div>CPU hilo principal media {perf.cpuMean.toFixed(2)} · p95 {perf.cpu95.toFixed(2)} ms</div>
+          <div>draw calls {perf.calls.toFixed(0)} · tris {(perf.tris / 1000).toFixed(0)}k</div>
+          <div>chunks {perf.chunksVisible}/{perf.chunksTotal} · sombras redibujadas {perf.shadowUpdates}</div>
+          {perf.heapMB > 0 && <div>heap JS {perf.heapMB.toFixed(0)} MB</div>}
         </div>
       )}
       {panel && <ControlsPanel input={engineRef.current?.input ?? null} touchOn={touchOn} onClose={() => setPanel(false)} onEdit={() => { setPanel(false); setEditing(true); }} />}

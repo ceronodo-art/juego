@@ -148,6 +148,17 @@ export class Body {
       const e = p.rollP; const ee = e * e * (3 - 2 * e);
       t.pitch = ee * Math.PI * 2;
       rate = 30;
+    } else if (p.mode === "mantle" && p.vault) {
+      // salto de obstáculo: manos apoyadas, piernas recogidas que pasan por encima y se extienden al caer
+      const m = p.mantleP;
+      t.planted = 0; rate = 24;
+      if (m < 0.5) {
+        t.shL = 1.5; t.shR = 1.5; t.elL = 0.25; t.elR = 0.25; t.abL = 0.45; t.abR = 0.45;
+        t.hipL = 1.5; t.knL = 1.7; t.hipR = 0.9; t.knR = 1.9; t.lean = 0.6; t.hipsY = 0.9;
+      } else {
+        t.shL = 0.4; t.shR = 0.4; t.elL = 0.5; t.elR = 0.5; t.abL = 0.3; t.abR = 0.3;
+        t.hipL = 0.7; t.knL = 0.5; t.hipR = -0.1; t.knR = 0.4; t.lean = 0.3; t.hipsY = 0.98;
+      }
     } else if (p.mode === "mantle") {
       const m = p.mantleP;
       if (m < 0.55) {

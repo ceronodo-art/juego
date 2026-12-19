@@ -30,6 +30,8 @@ export class Player {
   speed = 0;
   mantleP = 0;
   mantleHigh = false;
+  /** Salto rápido sobre un obstáculo bajo (conserva el impulso); si es false y mode === "mantle" es una trepa. */
+  vault = false;
   rollP = 0;
   wallSide = 0;
   wallClimb = false;
@@ -47,9 +49,11 @@ export class Player {
   private q: number[] = [];
   private coyote = 0;
   private jumpBuf = 0;
+  private intentT = 0; // el jugador acaba de pulsar saltar: autoriza trepar/saltar un borde aunque suelte el botón un instante
   private crouchBuf = 0;
   private wallCd = 0;
   private mantleCd = 0;
+  private kickCd = 0;
   private jumped = false;
   // golpes horizontales del frame
   private hitIds: number[] = [];
@@ -70,6 +74,8 @@ export class Player {
   private mDir = new THREE.Vector2();
   // wallrun
   private wallN = new THREE.Vector2();
+  private tmpN = new THREE.Vector2();
+  private wallDir = new THREE.Vector2(); // sentido de la carrera a lo largo de la pared (conserva el impulso de entrada)
   private wallT = 0;
   private noHitT = 0;
   private wallSpeed = 0;
@@ -104,12 +110,12 @@ export class Player {
     if (wl > 1) { wx /= wl; wz /= wl; }
     const hasInput = wl > 0.05;
 
-    this.coyote -= dt; this.jumpBuf -= dt; this.crouchBuf -= dt; this.wallCd -= dt; this.mantleCd -= dt;
+    this.coyote -= dt; this.jumpBuf -= dt; this.intentT -= dt; this.crouchBuf -= dt; this.wallCd -= dt; this.mantleCd -= dt; this.kickCd -= dt;
     this.stagger -= dt; this.landT += dt;
-    if (inp.jumpPressed) this.jumpBuf = 0.14;
-    if (inp.crouchPressed) this.crouchBuf = 0.35;
+    if (inp.jumpPressed) { this.jumpBuf = 0.18; this.intentT = 0.3; }
+    if (inp.jump) this.intentT = Math.max(this.intentT, 0.08);
+    if (inp.crouchPressed) this.crouchBuf = 0.4;
 
-    this.hitIds.length = 0; this.hitNx.length = 0; this.hitNz.length = 0;
     this.speedBefore = Math.hypot(this.vel.x, this.vel.z);
     const wasGround = this.onGround;
     const vyBefore = this.vel.y;
@@ -120,7 +126,7 @@ export class Player {
       return;
     }
 
-    if (this.onGround) { this.coyote = 0.12; this.airT = 0; } else this.airT += dt;
+    if (this.onGround) { this.coyote = 0.14; this.airT = 0; } else this.airT += dt;
 
     // ------------------------------------------------ control por modo
     if (this.mode !== "move") this.sprinting = false;
@@ -131,11 +137,21 @@ export class Player {
       if (this.stagger > 0) maxSp *= 0.45;
 
       if (this.onGround) {
-        const tx = wx * maxSp, tz = wz * maxSp;
-        const dx = tx - this.vel.x, dz = tz - this.vel.z;
-        const len = Math.hypot(dx, dz);
-        const acc = (hasInput ? 52 : 36) * dt;
-        if (len <= acc) { this.vel.x = tx; this.vel.z = tz; } else { this.vel.x += (dx / len) * acc; this.vel.z += (dz / len) * acc; }
+        const hs0 = Math.hypot(this.vel.x, this.vel.z);
+        const align = hasInput && hs0 > 0.1 ? (this.vel.x * wx + this.vel.z * wz) / (hs0 * wl) : 0;
+        if (hs0 > maxSp + 0.4 && align > 0.2) {
+          // impulso acumulado (tras caída, salto de pared, deslizamiento o voltereta): girar REDIRIGE la velocidad y solo se pierde poco a poco
+          const k = Math.min(1, 9 * dt), dx = this.vel.x / hs0 + (wx / wl - this.vel.x / hs0) * k, dz = this.vel.z / hs0 + (wz / wl - this.vel.z / hs0) * k;
+          const dl = Math.hypot(dx, dz) || 1;
+          const hs1 = Math.max(maxSp, hs0 - (2.6 + 2.4 * (1 - align)) * dt);
+          this.vel.x = (dx / dl) * hs1; this.vel.z = (dz / dl) * hs1;
+        } else {
+          const tx = wx * maxSp, tz = wz * maxSp;
+          const dx = tx - this.vel.x, dz = tz - this.vel.z;
+          const len = Math.hypot(dx, dz);
+          const acc = (hasInput ? 52 : 36) * dt;
+          if (len <= acc) { this.vel.x = tx; this.vel.z = tz; } else { this.vel.x += (dx / len) * acc; this.vel.z += (dz / len) * acc; }
+        }
       } else if (hasInput) {
         const hs0 = Math.hypot(this.vel.x, this.vel.z);
         this.vel.x += wx * 15 * dt; this.vel.z += wz * 15 * dt;
@@ -146,13 +162,8 @@ export class Player {
 
       // agacharse / deslizar
       const hs = Math.hypot(this.vel.x, this.vel.z);
-      if (this.onGround && inp.crouchPressed && hs > 6.4 && this.stagger <= 0) {
-        this.mode = "slide";
-        this.slideT = 0;
-        this.slideDir.set(this.vel.x / hs, this.vel.z / hs);
-        this.slideSpeed = Math.min(Math.max(hs, 8) * 1.12, 13);
-        this.h = H_LOW; this.crouching = false;
-        this.onEvent("slide");
+      if (this.onGround && inp.crouchPressed && hs > 5.8 && this.stagger <= 0) {
+        this.startSlide(hs);
       } else if (this.onGround) {
         if (inp.crouch) { this.crouching = true; this.h = H_LOW; }
         else if (this.crouching && this.canStand()) { this.crouching = false; this.h = H_STAND; }
@@ -167,7 +178,7 @@ export class Player {
         }
       }
       if (!this.onGround) {
-        this.vel.y -= G * dt * (this.vel.y > 0 && !inp.jump && this.jumped ? 2.0 : 1);
+        this.vel.y -= G * dt * (this.vel.y > 0 && !inp.jump && this.jumped ? 2.0 : inp.jump && Math.abs(this.vel.y) < 1.8 ? 0.82 : 1);
         if (this.vel.y < -62) this.vel.y = -62;
       } else {
         this.vel.y = -2;
@@ -175,9 +186,9 @@ export class Player {
       }
     } else if (this.mode === "slide") {
       this.slideT += dt;
-      this.slideSpeed = Math.max(0, this.slideSpeed * Math.exp(-0.75 * dt) - 1.6 * dt);
+      this.slideSpeed = Math.max(0, this.slideSpeed * Math.exp(-0.62 * dt) - 1.4 * dt);
       if (hasInput) {
-        this.slideDir.x += (wx - this.slideDir.x) * 1.6 * dt; this.slideDir.y += (wz - this.slideDir.y) * 1.6 * dt;
+        this.slideDir.x += (wx - this.slideDir.x) * 2.2 * dt; this.slideDir.y += (wz - this.slideDir.y) * 2.2 * dt;
         this.slideDir.normalize();
       }
       this.vel.x = this.slideDir.x * this.slideSpeed; this.vel.z = this.slideDir.y * this.slideSpeed;
@@ -196,10 +207,11 @@ export class Player {
       }
     } else if (this.mode === "roll") {
       this.rollP += dt / 0.62;
-      this.rollSpeed = Math.max(4.8, this.rollSpeed - 3.5 * dt);
+      this.rollSpeed = Math.max(4.8, this.rollSpeed - 3.0 * dt);
+      if (hasInput) { this.rollDir.x += (wx - this.rollDir.x) * 1.8 * dt; this.rollDir.y += (wz - this.rollDir.y) * 1.8 * dt; this.rollDir.normalize(); }
       this.vel.x = this.rollDir.x * this.rollSpeed; this.vel.z = this.rollDir.y * this.rollSpeed;
       this.vel.y = this.onGround ? -2 : this.vel.y - G * dt;
-      if (this.rollP >= 1 || (this.rollP > 0.7 && this.jumpBuf > 0)) {
+      if (this.rollP >= 1 || (this.rollP > 0.45 && this.jumpBuf > 0)) {
         this.mode = "move";
         if (this.canStand() && !inp.crouch) { this.h = H_STAND; this.crouching = false; } else { this.crouching = true; this.h = H_LOW; }
         if (this.jumpBuf > 0 && this.onGround && !this.crouching) {
@@ -207,10 +219,12 @@ export class Player {
         }
       }
     } else if (this.mode === "wallrun") {
-      this.updateWallrun(dt, inp, fwdX, fwdZ, rgtX, rgtZ, wx, wz);
+      this.updateWallrun(dt, inp, fwdX, fwdZ, wx, wz);
     }
 
     // ------------------------------------------------ integración con colisión (sub-pasos)
+    // (hasta aquí los golpes son los del frame anterior: sirven para decidir si SALTAR trepa o salta de la pared)
+    this.hitIds.length = 0; this.hitNx.length = 0; this.hitNz.length = 0;
     const steps = Math.max(1, Math.ceil(dt / 0.01));
     const sd = dt / steps;
     const startGround = this.onGround;
@@ -233,24 +247,27 @@ export class Player {
     if (!wasGround && this.onGround && this.mode !== "wallrun") {
       const impact = -vyBefore;
       this.landT = 0; this.landImpact = impact;
-      if (impact > 5.5 && this.mode === "move" && (this.crouchBuf > 0 || inp.crouch) && impact > 6.5) {
+      const hsL = Math.hypot(this.vel.x, this.vel.z);
+      if (impact > 5.8 && this.mode === "move" && (this.crouchBuf > 0 || inp.crouch)) {
         this.mode = "roll"; this.rollP = 0;
-        const hs = Math.hypot(this.vel.x, this.vel.z);
-        if (hs > 1.5) this.rollDir.set(this.vel.x / hs, this.vel.z / hs); else if (hasInput) this.rollDir.set(wx, wz); else this.rollDir.set(fwdX, fwdZ);
-        this.rollSpeed = Math.max(hs * 0.95, 6.8);
+        if (hsL > 1.5) this.rollDir.set(this.vel.x / hsL, this.vel.z / hsL); else if (hasInput) this.rollDir.set(wx, wz); else this.rollDir.set(fwdX, fwdZ);
+        this.rollSpeed = Math.max(hsL * 0.97, 6.8);
         this.h = H_LOW; this.crouching = false;
         this.onEvent("roll");
+      } else if (impact > 2.5 && this.mode === "move" && this.crouchBuf > 0 && hsL > 5.8 && this.stagger <= 0) {
+        this.startSlide(hsL); // aterrizar en carrera con «deslizar» pulsado: se convierte en slide sin perder velocidad
+        this.onEvent("land", impact);
       } else if (this.mode === "move") {
         if (impact > 17) {
-          this.stagger = 0.6; this.vel.x *= 0.3; this.vel.z *= 0.3;
+          this.stagger = 0.6; this.vel.x *= 0.35; this.vel.z *= 0.35;
           this.onEvent("stagger", impact);
-        } else if (impact > 9) { this.vel.x *= 0.82; this.vel.z *= 0.82; }
+        } else if (impact > 9 && this.jumpBuf <= 0) { const f = 0.9 - 0.14 * Math.min(1, (impact - 9) / 8); this.vel.x *= f; this.vel.z *= f; } // saltar al caer encadena sin penalización
         if (impact > 3.5) this.onEvent("land", impact);
       }
     }
 
-    if (this.mode === "move" || this.mode === "wallrun") this.tryMantle(wx, wz, hasInput);
-    if (this.mode === "move" && !this.onGround) this.tryWallrun(inp, fwdX, fwdZ, rgtX, rgtZ);
+    if (this.mode === "move" || this.mode === "wallrun") this.tryMantle(wx, wz, hasInput, inp.jump || this.intentT > 0);
+    if (this.mode === "move" && !this.onGround) this.tryWall(inp, fwdX, fwdZ);
 
     // fase de zancada y pasos
     if (this.onGround && this.mode === "move" && this.speed > 0.8) {
@@ -340,10 +357,18 @@ export class Player {
     return landed;
   }
 
-  // ------------------------------------------------------------------ trepar / vault
-  private tryMantle(wx: number, wz: number, hasInput: boolean) {
-    if (this.mantleCd > 0 || this.hitIds.length === 0 || !hasInput) return;
-    if (this.mode === "move" && this.stagger > 0) return;
+  private startSlide(hs: number) {
+    this.mode = "slide";
+    this.slideT = 0;
+    this.slideDir.set(this.vel.x / hs, this.vel.z / hs);
+    this.slideSpeed = Math.min(Math.max(hs, 8) * 1.12, 13);
+    this.h = H_LOW; this.crouching = false;
+    this.onEvent("slide");
+  }
+
+  // ------------------------------------------------------------------ trepar / vault (solo con SALTAR pulsado o recién pulsado: nunca por sí solo)
+  /** Busca un borde alcanzable entre los golpes del frame. Devuelve el índice del golpe o -1; `out` recibe (tx, top, tz). */
+  private findLedge(wx: number, wz: number, out: THREE.Vector3): number {
     const bx = this.world.bx;
     for (let k = 0; k < this.hitIds.length; k++) {
       const nx = this.hitNx[k], nz = this.hitNz[k];
@@ -360,55 +385,108 @@ export class Player {
       if (this.world.overlaps(tx - R, top + 0.03, tz - R, tx + R, top + H_STAND, tz + R)) continue;
       // columna libre sobre la posición actual
       if (this.world.overlaps(this.pos.x - R, this.pos.y + this.h, this.pos.z - R, this.pos.x + R, top + H_STAND, this.pos.z + R)) continue;
-      this.mode = "mantle";
-      this.mStart.copy(this.pos);
-      this.mTarget.set(tx, top, tz);
-      this.mantleHigh = rel > 1.15;
-      this.mDur = this.mantleHigh ? 0.62 : 0.45;
-      this.mantleP = 0;
-      this.mEntry = Math.max(this.speedBefore, 4);
-      this.mDir.set(-nx, -nz);
-      this.wallN.set(nx, nz);
-      this.vel.set(0, 0, 0);
-      this.h = H_STAND; this.crouching = false;
-      this.onGround = false;
-      this.onEvent("mantle");
-      return;
+      out.set(tx, top, tz);
+      return k;
     }
+    return -1;
+  }
+
+  private tryMantle(wx: number, wz: number, hasInput: boolean, intent: boolean) {
+    if (this.mantleCd > 0 || this.hitIds.length === 0 || !hasInput || !intent) return;
+    if (this.mode === "move" && this.stagger > 0) return;
+    const k = this.findLedge(wx, wz, this.mTarget);
+    if (k < 0) return;
+    const rel = this.mTarget.y - this.pos.y;
+    const entry = Math.max(this.speedBefore, 4);
+    this.mode = "mantle";
+    this.mStart.copy(this.pos);
+    this.vault = rel <= 1.2 && entry >= 5.5; // obstáculo bajo a buena velocidad: salto limpio sin parar
+    this.mantleHigh = !this.vault && rel > 1.15;
+    this.mDur = this.vault ? 0.3 : this.mantleHigh ? 0.55 : 0.4;
+    this.mantleP = 0;
+    this.mEntry = entry;
+    this.mDir.set(-this.hitNx[k], -this.hitNz[k]);
+    this.wallN.set(this.hitNx[k], this.hitNz[k]);
+    this.vel.set(0, 0, 0);
+    this.h = H_STAND; this.crouching = false;
+    this.onGround = false;
+    this.jumpBuf = 0; this.intentT = 0;
+    this.onEvent("mantle");
   }
 
   private updateMantle(dt: number) {
     this.mantleP = Math.min(1, this.mantleP + dt / this.mDur);
     const p = this.mantleP;
-    const up = Math.min(1, p / 0.62);
-    const fw = Math.max(0, (p - 0.5) / 0.5);
+    const up = Math.min(1, p / (this.vault ? 0.55 : 0.62));
+    const fw = Math.max(0, (p - (this.vault ? 0.12 : 0.45)) / (this.vault ? 0.88 : 0.55));
     const e = (t: number) => t * t * (3 - 2 * t);
     this.pos.x = this.mStart.x + (this.mTarget.x - this.mStart.x) * e(fw);
     this.pos.z = this.mStart.z + (this.mTarget.z - this.mStart.z) * e(fw);
-    this.pos.y = this.mStart.y + (this.mTarget.y - this.mStart.y) * e(up);
+    this.pos.y = this.mStart.y + (this.mTarget.y - this.mStart.y) * e(up) + (this.vault ? 0.18 * Math.sin(p * Math.PI) : 0);
     this.world.contain(this.pos, null, R);
     this.faceYaw = Math.atan2(this.mDir.x, this.mDir.y);
-    this.speed = 0;
+    this.speed = this.vault ? this.mEntry * 0.8 : 0;
     if (p >= 1) {
       this.mode = "move";
       this.pos.copy(this.mTarget);
       this.world.contain(this.pos, null, R);
       this.onGround = true;
-      const s = Math.min(this.mEntry * 0.8, 7.0);
+      const s = this.vault ? Math.min(Math.max(this.mEntry * 0.95, 5.5), 9.4) : Math.min(this.mEntry * 0.85, 7.5);
       this.vel.set(this.mDir.x * s, -2, this.mDir.y * s);
-      this.mantleCd = 0.3;
+      this.mantleCd = this.vault ? 0.1 : 0.2;
       this.landT = 0.2; this.landImpact = 0;
+      this.vault = false;
     }
   }
 
-  // ------------------------------------------------------------------ carrera en pared
-  private tryWallrun(inp: Inp, fwdX: number, fwdZ: number, rgtX: number, rgtZ: number) {
-    if (this.wallCd > 0 || inp.f < 0.1 || this.hitIds.length === 0 || this.vel.y < -10) return;
-    const bx = this.world.bx;
+  // ------------------------------------------------------------------ pared: carrera, trepa y salto
+  private tallWall(k: number): boolean {
+    const bx = this.world.bx, o = this.hitIds[k] * 6;
+    if (bx[o + 4] < this.pos.y + 2.6) return false; // pared lo bastante alta
+    return !(bx[o + 3] - bx[o] < 0.9 && bx[o + 5] - bx[o + 2] < 0.9); // columna fina no
+  }
+
+  /** Pared alta a ≤ 28 cm de los costados (aunque no se esté empujando contra ella): normal horizontal en `out`. */
+  private probeWall(out: THREE.Vector2): boolean {
+    const w = this.world, bx = w.bx, m = 0.28, x = this.pos.x, y = this.pos.y, z = this.pos.z;
+    const n = w.query(x - R - m, y + 0.4, z - R - m, x + R + m, y + 1.4, z + R + m, this.q);
+    let best = m + 1e-3, found = false;
+    for (let k = 0; k < n; k++) {
+      const o = this.q[k] * 6;
+      if (bx[o + 4] < y + 2.6 || (bx[o + 3] - bx[o] < 0.9 && bx[o + 5] - bx[o + 2] < 0.9)) continue;
+      const zOv = z + R > bx[o + 2] && z - R < bx[o + 5], xOv = x + R > bx[o] && x - R < bx[o + 3];
+      if (zOv) {
+        const gp = x - R - bx[o + 3], gn = bx[o] - (x + R);
+        if (gp > -0.05 && gp < best) { best = gp; out.set(1, 0); found = true; }
+        if (gn > -0.05 && gn < best) { best = gn; out.set(-1, 0); found = true; }
+      }
+      if (xOv) {
+        const gp = z - R - bx[o + 5], gn = bx[o + 2] - (z + R);
+        if (gp > -0.05 && gp < best) { best = gp; out.set(0, 1); found = true; }
+        if (gn > -0.05 && gn < best) { best = gn; out.set(0, -1); found = true; }
+      }
+    }
+    return found;
+  }
+
+  private tryWall(inp: Inp, fwdX: number, fwdZ: number) {
+    // patada de pared: SALTAR recién pulsado junto a una pared alta en el aire (también al caer rápido o sin avanzar): el jugador elige hacia dónde
+    if (this.jumpBuf > 0 && this.kickCd <= 0) {
+      let found = false, nx = 0, nz = 0;
+      for (let k = 0; k < this.hitIds.length && !found; k++) if (this.tallWall(k)) { found = true; nx = this.hitNx[k]; nz = this.hitNz[k]; }
+      if (!found && this.probeWall(this.tmpN)) { found = true; nx = this.tmpN.x; nz = this.tmpN.y; }
+      if (found) {
+        const hl = Math.hypot(fwdX, fwdZ) || 1, away = Math.max(0, fwdX * nx + fwdZ * nz) / hl;
+        const vn = this.vel.x * nx + this.vel.z * nz, kx = (this.vel.x - nx * vn) * 0.92, kz = (this.vel.z - nz * vn) * 0.92; // se conserva el impulso lateral
+        this.vel.set(kx + nx * 5.4 + fwdX * 2.0 * away, Math.max(8.2, this.vel.y), kz + nz * 5.4 + fwdZ * 2.0 * away);
+        this.jumpBuf = 0; this.jumped = true; this.kickCd = 0.35; this.wallCd = 0.3;
+        this.onEvent("walljump");
+        return;
+      }
+    }
+    if (this.wallCd > 0 || inp.f < 0.1 || this.vel.y < -10) return;
     for (let k = 0; k < this.hitIds.length; k++) {
-      const o = this.hitIds[k] * 6;
-      if (bx[o + 4] < this.pos.y + 2.6) continue; // pared lo bastante alta
-      if (bx[o + 3] - bx[o] < 0.9 && bx[o + 5] - bx[o + 2] < 0.9) continue; // columna fina
+      if (!this.tallWall(k)) continue;
       const nx = this.hitNx[k], nz = this.hitNz[k];
       const facing = -(fwdX * nx + fwdZ * nz);
       if (facing < 0.55 && this.speedBefore < 3.8) continue;
@@ -417,12 +495,16 @@ export class Player {
       this.wallT = 0; this.noHitT = 0;
       this.wallClimb = facing > 0.55;
       this.wallSpeed = Math.max(this.speedBefore, 7.0);
-      this.wallSide = -(nx * rgtX + nz * rgtZ) > 0 ? 1 : -1;
+      // sentido a lo largo de la pared: el del impulso que traías (o hacia donde miras si venías casi de frente)
+      const tx = -nz, tz = nx, vt = this.vel.x * tx + this.vel.z * tz, ft = fwdX * tx + fwdZ * tz;
+      const sgn = Math.abs(vt) > 1.5 ? Math.sign(vt) : ft >= 0 ? 1 : -1;
+      this.wallDir.set(tx * sgn, tz * sgn);
+      this.wallSide = -(nx * -this.wallDir.y + nz * this.wallDir.x) > 0 ? 1 : -1;
       return;
     }
   }
 
-  private updateWallrun(dt: number, inp: Inp, fwdX: number, fwdZ: number, rgtX: number, rgtZ: number, wx: number, wz: number) {
+  private updateWallrun(dt: number, inp: Inp, fwdX: number, fwdZ: number, wx: number, wz: number) {
     this.wallT += dt;
     // ¿seguimos tocando la pared? (los golpes del frame anterior ya no valen: usamos el empuje constante)
     const nx = this.wallN.x, nz = this.wallN.y;
@@ -430,40 +512,39 @@ export class Player {
     if (touching) this.noHitT = 0; else this.noHitT += dt;
     const facing = -(fwdX * nx + fwdZ * nz);
     this.wallClimb = facing > 0.55;
-    this.wallSide = -(nx * rgtX + nz * rgtZ) > 0 ? 1 : -1;
+    // mirar a lo largo de la pared en sentido contrario invierte la carrera (decisión del jugador)
+    const along = fwdX * this.wallDir.x + fwdZ * this.wallDir.y;
+    if (!this.wallClimb && along < -0.45) { this.wallDir.negate(); this.wallSpeed *= 0.85; }
+    this.wallSide = -(nx * -this.wallDir.y + nz * this.wallDir.x) > 0 ? 1 : -1;
 
-    const end = (cd = 0.35) => { this.mode = "move"; this.wallCd = cd; };
+    const end = (cd = 0.25) => { this.mode = "move"; this.wallCd = cd; };
     if (this.onGround) { end(); return; }
     if (this.jumpBuf > 0) {
+      // en lo alto de la pared con un borde a mano, SALTAR trepa en vez de saltar de la pared
+      if (this.wallClimb && this.hitIds.length && this.findLedge(wx, wz, this.mTarget) >= 0) { return; }
       this.jumpBuf = 0;
       if (this.wallClimb) { this.vel.set(nx * 7.0 + wx * 2.0, 8.8, nz * 7.0 + wz * 2.0); }
       else {
-        const dot = fwdX * nx + fwdZ * nz;
-        const tx = fwdX - nx * dot, tz = fwdZ - nz * dot;
-        const tl = Math.hypot(tx, tz) || 1;
-        const sp = Math.max(this.wallSpeed, 7) * 0.9;
-        this.vel.set(nx * 5.8 + (tx / tl) * sp, 8.6, nz * 5.8 + (tz / tl) * sp);
+        const sp = Math.max(this.wallSpeed, 7) * 0.92;
+        const hl = Math.hypot(fwdX, fwdZ) || 1, away = Math.max(0, fwdX * nx + fwdZ * nz) / hl;
+        this.vel.set(nx * 5.8 + this.wallDir.x * sp + fwdX * 1.6 * away, 8.6, nz * 5.8 + this.wallDir.y * sp + fwdZ * 1.6 * away);
       }
-      this.jumped = true;
+      this.jumped = true; this.kickCd = 0.3;
       this.onEvent("walljump");
-      end(0.4);
+      end(0.3);
       return;
     }
     if (this.noHitT > 0.16 || inp.f < 0.1) { end(); return; }
 
     if (this.wallClimb) {
-      if (this.wallT > 0.9) { end(0.5); return; }
+      if (this.wallT > 0.9) { end(0.4); return; }
       this.vel.x = -nx * 1.6; this.vel.z = -nz * 1.6;
       this.vel.y = 6.4 * Math.max(0.05, 1 - this.wallT / 0.9);
     } else {
-      if (this.wallT > 1.8) { end(0.5); return; }
-      const dot = fwdX * nx + fwdZ * nz;
-      let tx = fwdX - nx * dot, tz = fwdZ - nz * dot;
-      const tl = Math.hypot(tx, tz) || 1; tx /= tl; tz /= tl;
-      this.wallSpeed = Math.max(6, this.wallSpeed - 0.8 * dt);
-      this.vel.x = tx * this.wallSpeed - nx * 1.6; this.vel.z = tz * this.wallSpeed - nz * 1.6;
+      if (this.wallT > 2.0) { end(0.4); return; }
+      this.wallSpeed = Math.max(6, this.wallSpeed - 0.6 * dt);
+      this.vel.x = this.wallDir.x * this.wallSpeed - nx * 1.6; this.vel.z = this.wallDir.y * this.wallSpeed - nz * 1.6;
       this.vel.y = this.wallT < 0.18 ? Math.max(this.vel.y, 2.6) : this.vel.y - 5.5 * dt;
     }
   }
 }
-

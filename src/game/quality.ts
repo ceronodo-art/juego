@@ -2,7 +2,7 @@
  * Niveles de calidad.
  *
  * IMPORTANTE: los niveles conservan EXACTAMENTE sus parámetros (no se recorta resolución, sombras, bloom, distancia de vista,
- * detalle, MSAA ni efectos). NO existe ningún gobernador ni degradación automática: ningún sistema puede apagar ni reducir
+ * detalle, MSAA ni efectos). NO existe ninguna degradación automática: ningún sistema puede apagar ni reducir
  * nada para ganar FPS. «Automático» solo elige UNA VEZ el nivel de partida según el hardware (la misma heurística de siempre)
  * y se queda en él; el usuario puede elegir otro manualmente.
  */
@@ -32,7 +32,7 @@ export const TIERS: Record<TierId, Tier> = {
   ultra:  { dpr: 2,    view: 1500, shadow: 2048, extent: 120, samples: 4, bloom: 4, rays: true,  fx: true,  motes: 380, detail: 360, mid: 340, traffic: 1,    cables: true },
 };
 
-/** Nivel de partida del modo automático (heurística de hardware idéntica a la versión anterior, sin gobernador posterior). */
+/** Nivel de partida del modo automático (heurística de hardware, una sola vez; no cambia después). */
 export function guessTier(): TierId {
   const c = navigator.hardwareConcurrency || 4;
   const dpr = window.devicePixelRatio || 1;

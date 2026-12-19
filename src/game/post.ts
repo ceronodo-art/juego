@@ -190,8 +190,8 @@ export class PostFX {
   }
 
   /** Reconfigura tamaños. Solo reasigna memoria cuando algo cambia realmente. */
-  configure(dispW: number, dispH: number, scale: number, samples: number, bloomLevels: number) {
-    const iw = Math.max(2, Math.round(dispW * scale)), ih = Math.max(2, Math.round(dispH * scale));
+  configure(dispW: number, dispH: number, samples: number, bloomLevels: number) {
+    const iw = Math.max(2, dispW), ih = Math.max(2, dispH);
     if (!this.sceneRT || samples !== this.samples) {
       this.sceneRT?.dispose();
       this.sceneRT = new THREE.WebGLRenderTarget(iw, ih, { type: THREE.HalfFloatType, samples, depthBuffer: true, generateMipmaps: false, resolveDepthBuffer: false }); // el depth no se vuelve a leer: se evita el blit/resolve de profundidad MSAA (ancho de banda, sobre todo en GPUs tile-based)

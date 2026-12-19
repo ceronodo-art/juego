@@ -1,6 +1,5 @@
 import * as THREE from "three";
 import { atmos } from "./atmosphere";
-import { OPT } from "./opt";
 
 // Uniformes compartidos por todos los materiales (se actualizan una vez por frame).
 export const shared = {
@@ -58,11 +57,7 @@ const WALL_GLSL = /* glsl */ `
   else if (abs(N.z) > 0.5) { uv = vec2(P.x, P.y); edgeH = (0.5 - abs(vLocal.x)) * vSize.x; }
   else { uv = P.xz; edgeH = min((0.5 - abs(vLocal.x)) * vSize.x, (0.5 - abs(vLocal.z)) * vSize.z); }
   // huella del píxel sobre la superficie (metros de 'uv' por píxel). Base de todo el filtrado anti-alias/moiré.
-  #ifdef AA
     vec2 fuv = fwidth(uv);
-  #else
-    vec2 fuv = vec2(0.);
-  #endif
   float fpx = max(fuv.x, fuv.y);
   float styleI = floor(vStyle + 0.5);
   float bH = h21(floor(vSize.xz) + vSize.y * 0.37);
@@ -168,12 +163,8 @@ const WALL_GLSL = /* glsl */ `
     vec2 m = (fract(cc) - 0.5) * cell; m.y -= yo;
     vec2 q = abs(m) - win*0.5;
     float d = max(q.x, q.y);
-    #ifdef AA
       float aaw = max(0.5*fpx, 1e-4);
       float inside = (1. - smoothstep(-aaw, aaw, d)) * okY * okE; // borde con cobertura analítica (sin escalones)
-    #else
-      float inside = (1. - step(0., d)) * okY * okE;
-    #endif
     float frame = smoothstep(0.55, 0.0, d) * (1. - inside) * okY * okE;
     // La rejilla se promedia cuando la celda mide menos de ~3 píxeles (moiré y "puntitos" de ventanas lejanas)
     float cellPx = fpx / min(cell.x, cell.y);
@@ -272,11 +263,7 @@ const GROUND_GLSL = /* glsl */ `
   float fdist = smoothstep(70., 260., dist);
   float far2 = smoothstep(120., 420., dist);
   // huella del píxel sobre el suelo en cada eje (a ras de suelo es enorme en profundidad: ahí nacen el moiré y los dientes de las marcas)
-  #ifdef AA
     vec2 fp2 = fwidth(P2);
-  #else
-    vec2 fp2 = vec2(0.);
-  #endif
   float fpn = 0.5*(fp2.x + fp2.y);
   const float HALFM = ${MAP_HALF.toFixed(1)};
   const float PITCH_ = ${PITCH.toFixed(1)};
@@ -488,8 +475,6 @@ export function makeConcrete(low: boolean, ground = false, lod = 0, merged = fal
         "#include <common>",
         `#include <common>
         ${lod > 0 ? "#define LODMID" : ""}
-        ${lod > 1 ? "#define LODFAR" : ""}
-        ${OPT.shaderAA ? "#define AA" : ""}
         #define OCT ${low || lod > 0 ? 2 : 4}
         uniform float uNight; uniform float uTime; uniform vec3 uSkyTint; uniform float uWet;
         uniform vec3 uCapA; uniform vec3 uCapB; uniform float uCapR; uniform vec3 uSunW;
@@ -510,8 +495,7 @@ export function makeConcrete(low: boolean, ground = false, lod = 0, merged = fal
       .replace("#include <roughnessmap_fragment>", `#include <roughnessmap_fragment>\nroughnessFactor = gRough;`)
       .replace(
         "#include <normal_fragment_maps>",
-        // lod 2 (gigantes a >1 km): sin bump por derivadas (el micro-relieve no es resoluble) → menos ALU y sin destellos
-        lod > 1 ? "#include <normal_fragment_maps>" : `#include <normal_fragment_maps>
+        `#include <normal_fragment_maps>
         {
           vec2 dh = vec2(dFdx(gH), dFdy(gH));
           vec3 sX = dFdx(-vViewPosition); vec3 sY = dFdy(-vViewPosition);
@@ -534,7 +518,7 @@ export function makeConcrete(low: boolean, ground = false, lod = 0, merged = fal
       )
       .replace("#include <emissivemap_fragment>", `#include <emissivemap_fragment>\ntotalEmissiveRadiance += gEmit;`);
   };
-  m.customProgramCacheKey = () => `concrete-${low}-${ground}-${lod}-${merged}-${OPT.shaderAA ? "aa" : "raw"}`;
+  m.customProgramCacheKey = () => `concrete-${low}-${ground}-${lod}-${merged}-aa`;
   return m;
 }
 
@@ -566,7 +550,7 @@ export function makeEmissive(): THREE.MeshBasicMaterial {
   const m = new THREE.MeshBasicMaterial({ color: 0xffffff });
   // Tiras de neón a 4–20 cm de la pared: con depth de 24 bits y near 0.15 la resolución a 300 m es ~4 cm y a 1 km ~40 cm → z-fighting.
   // polygonOffset en UNIDADES (1 unidad = 1 paso de profundidad, escala solo con la distancia) los acerca a la cámara lo justo.
-  if (OPT.emisOffset) { m.polygonOffset = true; m.polygonOffsetFactor = 0; m.polygonOffsetUnits = -2; }
+  m.polygonOffset = true; m.polygonOffsetFactor = 0; m.polygonOffsetUnits = -2; // neones a pocos cm de la pared: sin z-fighting a distancia
   m.onBeforeCompile = (sh) => {
     atmos(sh);
     sh.uniforms.uNight = shared.uNight;
@@ -578,7 +562,7 @@ export function makeEmissive(): THREE.MeshBasicMaterial {
       .replace("#include <color_fragment>", "#include <color_fragment>\ndiffuseColor.rgb *= mix(1.0, 0.03 + uNight*1.1, step(0.5, vSt));");
   };
   m.customProgramCacheKey = () => "emissive-night";
-  if (OPT.emisOffset) m.customProgramCacheKey = () => "emissive-night-po";
+  m.customProgramCacheKey = () => "emissive-night-po";
   return m;
 }
 
@@ -593,7 +577,7 @@ export const SKY_UNIFORMS = {
 };
 
 /** Profundidad (seno del ángulo bajo el horizonte) de la falda del cielo visible: ~8°. Por debajo de ella solo hay color de fondo (vacío). */
-export const SKY_SKIRT = Math.sin(0.1405);
+const SKY_SKIRT = Math.sin(0.1405);
 /** Color del vacío bajo el horizonte: exactamente lo que el cielo da en y = 0 sin sol/nubes (horizonte·1.044 + resplandor nocturno de la ciudad). */
 export function skyVoidColor(horizon: THREE.Color, night: number, out: THREE.Color): THREE.Color {
   return out.setRGB(horizon.r * 1.044 + 0.25 * night, horizon.g * 1.044 + 0.25 * night * 0.42, horizon.b * 1.044 + 0.25 * night * 0.18);

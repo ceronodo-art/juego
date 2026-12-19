@@ -1,5 +1,3 @@
-import { faceCover } from "./prune";
-
 /**
  * Máscara de CARAS visibles por caja (misma demostración que la poda de cajas, pero cara a cara).
  * Una cara se descarta si:
@@ -15,7 +13,51 @@ export interface BoxInst { x: number; y: number; z: number; sx: number; sy: numb
 export interface FaceReport { boxes: number; kept: number; facesTotal: number; facesKept: number; coveredFaces: number; groundBottoms: number; coplanarDropped: number; ms: number }
 
 const FACE_A = [1, 0, 0, 2, 2, 1], FACE_S = [1, 1, -1, 1, -1, -1];
-const T = 1e-4, D = 1e-3;
+const T = 1e-4; // tolerancia de unión entre cajas contiguas (0.1 mm)
+const D = 1e-3; // espesor de la losa exterior que debe estar ocupada (1 mm)
+
+/** ¿La cara (eje a, signo s) de la caja i está cubierta? Devuelve -1 no, -2 cubierta por unión, j>=0 cubierta íntegra por la caja j. */
+export function faceCover(i: number, a: number, s: number, cand: number[], mn: Float64Array, mx: Float64Array, rects: number[]): number {
+  const u = (a + 1) % 3, v = (a + 2) % 3;
+  const p = s > 0 ? mx[i * 3 + a] : mn[i * 3 + a];
+  const u0 = mn[i * 3 + u], u1 = mx[i * 3 + u], v0 = mn[i * 3 + v], v1 = mx[i * 3 + v];
+  rects.length = 0;
+  let single = -1;
+  for (let k = 0; k < cand.length; k++) {
+    const j = cand[k];
+    const occ = s > 0 ? mn[j * 3 + a] <= p + T && mx[j * 3 + a] >= p + D : mx[j * 3 + a] >= p - T && mn[j * 3 + a] <= p - D;
+    if (!occ) continue;
+    const ru0 = Math.max(mn[j * 3 + u] - T, u0), ru1 = Math.min(mx[j * 3 + u] + T, u1);
+    const rv0 = Math.max(mn[j * 3 + v] - T, v0), rv1 = Math.min(mx[j * 3 + v] + T, v1);
+    if (ru1 <= ru0 || rv1 <= rv0) continue;
+    if (ru0 <= u0 && ru1 >= u1 && rv0 <= v0 && rv1 >= v1) { if (single < 0) single = j; }
+    rects.push(ru0, ru1, rv0, rv1);
+  }
+  if (single >= 0) return single;
+  const nr = rects.length / 4;
+  if (nr < 2) return -1;
+  // cobertura de la unión por compresión de coordenadas
+  const us = [u0, u1], vs = [v0, v1];
+  for (let r = 0; r < nr; r++) { us.push(rects[r * 4], rects[r * 4 + 1]); vs.push(rects[r * 4 + 2], rects[r * 4 + 3]); }
+  us.sort((x, y) => x - y); vs.sort((x, y) => x - y);
+  for (let ui = 0; ui < us.length - 1; ui++) {
+    if (us[ui + 1] - us[ui] <= 1e-9) continue;
+    const um = (us[ui] + us[ui + 1]) / 2;
+    if (um < u0 || um > u1) continue;
+    for (let vi = 0; vi < vs.length - 1; vi++) {
+      if (vs[vi + 1] - vs[vi] <= 1e-9) continue;
+      const vm = (vs[vi] + vs[vi + 1]) / 2;
+      if (vm < v0 || vm > v1) continue;
+      let ok = false;
+      for (let r = 0; r < nr; r++) {
+        if (um >= rects[r * 4] && um <= rects[r * 4 + 1] && vm >= rects[r * 4 + 2] && vm <= rects[r * 4 + 3]) { ok = true; break; }
+      }
+      if (!ok) return -1;
+    }
+  }
+  return -2;
+}
+
 
 export function maskFaces<I extends BoxInst>(solid: Map<number, I[]>): { map: Map<number, { list: I[]; mask: Uint8Array }>; report: FaceReport } {
   const t0 = performance.now();

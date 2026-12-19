@@ -12,27 +12,18 @@ import { InputHub, CTX_FALL, CTX_RUN, CTX_WALL } from "./input";
 import { prefs } from "./prefs";
 import { TRAFFIC_UNIFORMS } from "./cityfx";
 import { clamp } from "./rng";
-import { OPT } from "./opt";
 
 export type Quality = QualityId;
 
 export interface HudData {
   speed: number; height: number; heading: number; found: number; total: number;
   targetDist: number; targetArrow: number; targetName: string; mode: string;
-  envName: string; fps: number; fp: boolean; muted: boolean; res: number; volume: number; step: number; tier: string;
+  envName: string; fps: number; fp: boolean; muted: boolean; volume: number;
 }
 export interface Callbacks {
   onToast: (title: string, sub?: string) => void;
   onLock: (locked: boolean) => void;
 }
-export interface BenchReport {
-  frames: number; seconds: number; fpsAvg: number; ft50: number; ft95: number; ft99: number;
-  cpu50: number; cpu95: number; cpuMean: number; gpuMs: number; gpuSupported: boolean;
-  calls: number; callsMax: number; tris: number; uploadKB: number; heapMB: number; heapGrowMB: number;
-  geoms: number; textures: number; programs: number; res: number; step: number; tier: string; shadowUpdates: number;
-  chunksVisible: number; chunksOccluded: number; renderer: string; route: [number, number, number];
-}
-
 interface Env {
   name: string; elev: number; az: number; sunI: number; hemiI: number; fogMul: number; night: number; sunSize: number; exposure: number; envI: number;
   wet: number; fogH: number; scat: number; bloom: number; sat: number;
@@ -118,9 +109,8 @@ class PointPool {
     this.age[i] = 0; this.life[i] = life; this.size[i] = size; this.base[i] = alpha;
     this.points.visible = true;
   }
-  /** Devuelve los bytes subidos a la GPU este frame (0 si no hay partículas vivas). */
-  update(dt: number): number {
-    if (this.live <= 0) { this.points.visible = false; return 0; }
+  update(dt: number) {
+    if (this.live <= 0) { this.points.visible = false; return; }
     const damp = Math.exp(-2.2 * dt);
     let live = 0;
     for (let i = 0; i < this.n; i++) {
@@ -137,7 +127,6 @@ class PointPool {
     }
     this.live = live;
     this.aPos.needsUpdate = true; this.aAl.needsUpdate = true; this.aSz.needsUpdate = true;
-    return this.n * 5 * 4;
   }
 }
 
@@ -178,17 +167,16 @@ class MoteField {
 }
 
 export class Engine {
-  hud: HudData = { speed: 0, height: 0, heading: 0, found: 0, total: 0, targetDist: 0, targetArrow: 0, targetName: "", mode: "", envName: "", fps: 60, fp: false, muted: false, res: 1, volume: 0.9, step: 0, tier: "" };
+  hud: HudData = { speed: 0, height: 0, heading: 0, found: 0, total: 0, targetDist: 0, targetArrow: 0, targetName: "", mode: "", envName: "", fps: 60, fp: false, muted: false, volume: 0.9 };
   locked = false;
   readonly perf = new PerfMonitor();
   /** Entrada táctil + mando (el teclado/ratón siguen entrando por los manejadores de abajo, sin cambios). */
   readonly input = new InputHub();
-  ttpMs = 0; // tiempo hasta el primer frame jugable (desde el inicio de la navegación)
 
   private container: HTMLElement;
   private quality: QualityId;
   private tier!: Tier;
-  private cur = { scale: 1, rays: true, fx: true, bloom: 4, motes: 0, detail: 260, mid: 280, shadowLive: true, view: 1250 };
+  private cur = { rays: true, fx: true, bloom: 4, motes: 0, detail: 260, mid: 280, view: 1250 };
   private cb: Callbacks;
   private renderer!: THREE.WebGLRenderer;
   private post!: PostFX;
@@ -228,6 +216,7 @@ export class Engine {
   private bob = 0;
   private extraPitch = 0;
   private dip = 0;
+  private fovKick = 0; // pulso de FOV en deslizamiento / salto de pared / trepa (decae solo)
 
   // entrada
   private keys = new Set<string>();
@@ -254,10 +243,7 @@ export class Engine {
   private tmpR = new THREE.Vector3();
   private tmpU = new THREE.Vector3();
 
-  // calidad dinámica
-  resScale = 1;
   private lastDelta = 16.7;
-  private lastCpu = 0;
   attract = true;
 
   private time = 0;
@@ -276,7 +262,6 @@ export class Engine {
   private canyon = 0.2;
   private volume = 0.9;
   private ptScale = 600;
-  private bench: null | { t: number; dur: number; n: number; ft: Float32Array; cpu: Float32Array; calls: Float32Array; tris: Float32Array; up: number; gpu: number; gpuN: number; heap0: number; resolve: (r: BenchReport) => void; cycleEnv: boolean; envDone: number; fdt: number } = null;
 
   constructor(container: HTMLElement, quality: QualityId, cb: Callbacks) {
     this.container = container;
@@ -299,7 +284,6 @@ export class Engine {
     // (menos memoria y ancho de banda, sobre todo en GPUs tile-based). Toda la escena se dibuja en el RT HDR, que sí lo tiene.
     renderer.domElement.style.cssText = "position:absolute;inset:0;width:100%;height:100%;display:block";
     this.container.prepend(renderer.domElement);
-    this.perf.attach(renderer);
     this.post = new PostFX(renderer);
     this.shadowsOn = q.shadow > 0;
     this.hookShadowPass();
@@ -326,10 +310,9 @@ export class Engine {
     const skyMat = makeSkyMaterial(true);
     this.scene.background = this.voidColor;
     this.sky = new THREE.Mesh(new THREE.SphereGeometry(100, 32, 9, 0, Math.PI * 2, 0, Math.PI / 2 + 0.1405), skyMat);
-    // Orden de dibujo (opacos): ciudad cercana (0) → gigantes lejanos (1) → suelo (2) → cielo (3).
-    // Antes: cielo (-1000) y suelo (material.id menor) se sombreaban ENTEROS primero y los edificios los tapaban después.
+    // Orden de dibujo (opacos): ciudad por anillos cerca→lejos (0–6) → suelo (10) → cielo (20): early-Z real, el cielo solo pinta lo que queda libre.
     // El cielo ya fuerza z = w (profundidad 1.0) y no escribe depth, así que al final solo pinta los píxeles que quedan libres.
-    this.sky.renderOrder = OPT.order ? 20 : -1000; this.sky.frustumCulled = false;
+    this.sky.renderOrder = 20; this.sky.frustumCulled = false;
     this.scene.add(this.sky);
     this.skyProbe = new THREE.Mesh(new THREE.SphereGeometry(100, 32, 16), makeSkyMaterial(false)); // mapa de entorno (IBL): esfera completa, nunca se dibuja en pantalla
     this.skyScene.add(this.skyProbe);
@@ -396,14 +379,12 @@ export class Engine {
     this.scene.updateMatrixWorld(true);
     this.scene.matrixWorldAutoUpdate = false;
     report?.(1, "Listo");
-    this.ttpMs = performance.now();
   }
 
   /** Dos frames de calentamiento (sombras, exposición automática, post) para que el primer frame visible sea el definitivo. */
   private frameWarm() {
     this.frame(0.016);
     this.frame(0.016);
-    this.perf.stats.frames = 0;
   }
 
   private makeBlimps() {
@@ -524,7 +505,7 @@ export class Engine {
   };
   private onCtxRestored = () => {
     this.ctxLost = false;
-    this.perf.resetGpu(); this.post.resetExposure();
+    this.post.resetExposure();
     this.shValidN = this.shValidF = false; this.envDirty = true; this.regenEnvMap(); // el PMREM y el shadow map eran contenido de GPU
     this.cb.onToast("Gráficos restaurados", "Tu partida sigue donde estaba");
   };
@@ -555,14 +536,6 @@ export class Engine {
     this.envT = 0;
     this.cb.onToast(ENVS[this.envIdx].name, "Cambia la luz de la ciudad");
   }
-  /** Fuerza un ambiente concreto sin transición (capturas/benchmarks deterministas). */
-  setEnv(i: number) {
-    this.envIdx = ((i % ENVS.length) + ENVS.length) % ENVS.length;
-    this.envT = 1; this.envCur = cloneEnv(ENVS[this.envIdx]); this.envFrom = cloneEnv(this.envCur);
-    this.envDirty = true; this.lastEnvGen = -9;
-    this.applyEnv(true); this.shValidN = this.shValidF = false;
-  }
-
   private applyEnv(force = false) {
     const e = this.envCur;
     if (this.envT < 1 || force) {
@@ -625,15 +598,13 @@ export class Engine {
   }
 
   // ------------------------------------------------------------------ tamaño / calidad
-  /** Fija los parámetros del nivel elegido (sin escalones ni degradación: siempre la definición completa del nivel). */
+  /** Fija los parámetros del nivel elegido (siempre la definición completa del nivel: no hay degradación automática). */
   private applyStep() {
     const t = this.tier, c = this.cur;
-    c.scale = 1; c.rays = t.rays; c.fx = t.fx; c.bloom = t.bloom >= 2 ? t.bloom : 0;
-    c.motes = t.motes; c.detail = t.detail; c.mid = t.mid; c.shadowLive = true; c.view = t.view;
-    this.resScale = 1;
+    c.rays = t.rays; c.fx = t.fx; c.bloom = t.bloom >= 2 ? t.bloom : 0;
+    c.motes = t.motes; c.detail = t.detail; c.mid = t.mid; c.view = t.view;
     this.motes?.setCount(c.motes);
   }
-  private forceEnvApply = false;
 
   private resize() {
     const w = this.container.clientWidth || window.innerWidth, h = this.container.clientHeight || window.innerHeight;
@@ -644,7 +615,7 @@ export class Engine {
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
-    this.post.configure(Math.round(w * dpr), Math.round(h * dpr), this.cur.scale, this.tier.samples, this.cur.bloom);
+    this.post.configure(Math.round(w * dpr), Math.round(h * dpr), this.tier.samples, this.cur.bloom);
     this.updatePtScale();
   }
   private updatePtScale() {
@@ -675,10 +646,10 @@ export class Engine {
         a?.footstep(v, this.surface(), p.sprinting);
         if (p.sprinting) { this.sprintT += 1; if (this.sprintT % 6 === 0) a?.breath(clamp(this.sprintT / 40, 0.4, 1.2)); } else this.sprintT = Math.max(0, this.sprintT - 0.5);
         break;
-      case "mantle": a?.mantle(); this.dust(0.6, 6); break;
+      case "mantle": a?.mantle(); this.dust(0.6, 6); this.dip = Math.max(this.dip, 0.08); break;
       case "roll": a?.roll(); this.dust(1, 10); this.dip = 0.12; break;
-      case "walljump": a?.wallJump(); this.dust(0.6, 4); break;
-      case "slide": a?.slideStart(this.surface()); break;
+      case "walljump": a?.wallJump(); this.dust(0.6, 4); this.fovKick = Math.max(this.fovKick, 5); this.input.haptic("jump"); break;
+      case "slide": a?.slideStart(this.surface()); this.fovKick = Math.max(this.fovKick, 3); break;
     }
   }
   private dust(s: number, n: number) {
@@ -699,53 +670,14 @@ export class Engine {
       this.raf = requestAnimationFrame(loop);
       if (this.ctxLost) return;
       const cap = prefs.touch.fpsCap;
-      if (cap > 0 && !this.bench && now - last < 1000 / cap - 1.5) return; // límite opcional (batería en pantallas 90/120 Hz); 0 = sin límite
+      if (cap > 0 && now - last < 1000 / cap - 1.5) return; // límite opcional (batería en pantallas 90/120 Hz); 0 = sin límite
       const delta = Math.max(0.01, now - last); // el timestamp de rAF puede ser anterior a performance.now(): nunca dt ≤ 0
       last = now;
       this.lastDelta = delta;
-      const dt = this.bench ? this.bench.fdt : Math.min(0.05, delta / 1000); // el benchmark usa paso fijo → ruta idéntica a cualquier fps
+      const dt = Math.min(0.05, delta / 1000);
       this.frame(dt);
     };
     this.raf = requestAnimationFrame(loop);
-  }
-
-  /**
-   * Benchmark determinista: ruta fija (carrera + saltos + giro de cámara) con paso de simulación fijo de 1/60 s.
-   * Mide frame-time real (rAF), CPU del hilo principal, draw calls, triángulos, subidas CPU→GPU y tiempo GPU si hay timer query.
-   */
-  benchmark(seconds = 20, cycleEnv = false, fixedDt = 1 / 60): Promise<BenchReport> {
-    return new Promise((resolve) => {
-      const cap = Math.ceil(seconds * 300);
-      this.player.respawn(this.world.spawn, this.world.spawnYaw);
-      this.yaw = this.world.spawnYaw; this.pitch = 0.12;
-      this.locked = true; this.attract = false; this.keys.clear();
-      const pm = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory;
-      this.bench = { t: 0, dur: seconds, n: 0, ft: new Float32Array(cap), cpu: new Float32Array(cap), calls: new Float32Array(cap), tris: new Float32Array(cap), up: 0, gpu: 0, gpuN: 0, heap0: pm ? pm.usedJSHeapSize : 0, resolve, cycleEnv, envDone: 0, fdt: fixedDt };
-      this.perf.shadowUpdates = 0;
-    });
-  }
-  private benchTick(dt: number, calls: number, tris: number) {
-    const b = this.bench!;
-    if (b.n < b.ft.length && b.t > 0.3) { // se descartan los primeros 0.3 s de simulación (calentamiento)
-      b.ft[b.n] = this.lastDelta; b.cpu[b.n] = this.lastCpu; b.calls[b.n] = calls; b.tris[b.n] = tris; b.n++;
-    }
-    b.t += dt;
-    if (b.t < b.dur) return;
-    const pct = (a: Float32Array, n: number, q: number) => { const s = a.slice(0, n).sort(); return s[Math.min(n - 1, Math.floor(q * n))]; };
-    const mean = (a: Float32Array, n: number) => { let s = 0; for (let i = 0; i < n; i++) s += a[i]; return s / n; };
-    const n = Math.max(1, b.n), st = this.perf.stats, pm = (performance as unknown as { memory?: { usedJSHeapSize: number } }).memory;
-    let callsMax = 0; for (let i = 0; i < n; i++) callsMax = Math.max(callsMax, b.calls[i]);
-    const p = this.player.pos;
-    const rep: BenchReport = {
-      frames: n, seconds: b.dur, fpsAvg: 1000 / mean(b.ft, n), ft50: pct(b.ft, n, 0.5), ft95: pct(b.ft, n, 0.95), ft99: pct(b.ft, n, 0.99),
-      cpu50: pct(b.cpu, n, 0.5), cpu95: pct(b.cpu, n, 0.95), cpuMean: mean(b.cpu, n), gpuMs: st.gpuMs, gpuSupported: st.gpuSupported,
-      calls: mean(b.calls, n), callsMax, tris: mean(b.tris, n), uploadKB: st.uploadKB, heapMB: pm ? pm.usedJSHeapSize / 1048576 : 0, heapGrowMB: pm ? (pm.usedJSHeapSize - b.heap0) / 1048576 : 0,
-      geoms: this.renderer.info.memory.geometries, textures: this.renderer.info.memory.textures, programs: this.renderer.info.programs?.length ?? 0,
-      res: this.resScale, step: 0, tier: this.quality, shadowUpdates: this.perf.shadowUpdates,
-      chunksVisible: this.world.stats.visible, chunksOccluded: this.world.stats.occluded, renderer: st.renderer, route: [+p.x.toFixed(1), +p.y.toFixed(1), +p.z.toFixed(1)],
-    };
-    this.bench = null; this.locked = false; this.attract = true; this.keys.clear();
-    b.resolve(rep);
   }
 
   private frame(dt: number) {
@@ -756,20 +688,11 @@ export class Engine {
     shared.uTime.value = this.time;
     const p = this.player;
 
-    // entrada (o ruta determinista del benchmark)
+    // entrada
     const k = this.keys;
-    const bn = this.bench;
-    if (bn) {
-      const t = bn.t;
-      this.yaw = this.world.spawnYaw + Math.sin(t * 0.35) * 1.1 + t * 0.12;
-      this.pitch = 0.12 + 0.08 * Math.sin(t * 0.5);
-      k.add("KeyW"); k.add("ShiftLeft");
-      if (t > 1.5 + bn.envDone * 2.2 && bn.envDone < 400) { this.jumpPressed = true; bn.envDone++; }
-      if (bn.cycleEnv && ((t > bn.dur * 0.35 && this.envIdx === 0) || (t > bn.dur * 0.7 && this.envIdx === 1))) this.nextEnv();
-    }
     const hub = this.input;
     hub.pollPad(dt, this.locked); // mando (solo cuesta algo si hay uno conectado)
-    if (this.locked && !bn) { // cámara táctil/mando: se consume UNA vez por frame (aceleración + suavizado mínimo)
+    if (this.locked) { // cámara táctil/mando: se consume UNA vez por frame (aceleración + suavizado mínimo)
       hub.consumeLook(dt);
       if (hub.dYaw !== 0 || hub.dPitch !== 0) { this.yaw += hub.dYaw; this.pitch = clamp(this.pitch + hub.dPitch, -1.45, 1.45); }
     }
@@ -780,7 +703,7 @@ export class Engine {
     const r = hub.touchR === 0 && hub.padR === 0 ? kr : clamp(kr + hub.touchR + hub.padR, -1, 1);
     const inp = this.inp;
     inp.f = f; inp.r = r; inp.sprint = k.has("ShiftLeft") || k.has("ShiftRight") || hub.touchSprint || hub.padSprint;
-    inp.jump = k.has("Space") || (!!bn && this.jumpPressed) || hub.jumpHeld; inp.jumpPressed = this.jumpPressed;
+    inp.jump = k.has("Space") || hub.jumpHeld; inp.jumpPressed = this.jumpPressed;
     inp.crouch = k.has("KeyC") || k.has("ControlLeft") || hub.crouchHeld; inp.crouchPressed = this.crouchPressed;
     inp.yaw = this.yaw; inp.pitch = this.pitch;
     this.jumpPressed = false; this.crouchPressed = false; hub.jumpLatch = false; hub.crouchLatch = false;
@@ -798,6 +721,7 @@ export class Engine {
         this.safeT += dt;
         if (this.safeT > 1.0) { this.safeT = 0; this.lastSafe.copy(p.pos); }
       } else this.safeT = 0;
+      if (this.world.outside(p.pos)) p.respawn(this.lastSafe, this.yaw); // último recurso: físicamente no se puede salir del recinto
       this.checkBeacons();
       // contexto para la UI táctil (solo resalta) + háptica de wallrun
       let bits = 0;
@@ -812,7 +736,7 @@ export class Engine {
     this.body.update(dt, p, this.yaw, this.pitch, this.fp, this.time);
     this.updateCamera(dt, inp);
     this.camera.updateMatrixWorld();
-    this.perf.uploadBytes += this.puffs.update(dt);
+    this.puffs.update(dt);
     this.emitMovementDust(dt);
     for (const b of this.blimps) {
       b.a += b.s * dt;
@@ -821,8 +745,7 @@ export class Engine {
       b.g.updateMatrix(); b.g.updateMatrixWorld(true);
     }
 
-    this.applyEnv(this.forceEnvApply);
-    this.forceEnvApply = false;
+    this.applyEnv();
     this.updateLights();
     this.sky.position.copy(this.camera.position);
     if (!this.scene.matrixWorldAutoUpdate) { // solo lo dinámico: cielo, jugador, bufanda, sol, hemisferio y partículas
@@ -842,34 +765,15 @@ export class Engine {
     this.updateAudio(dt);
     this.updateHud(dt);
 
-    this.perf.gpuBegin();
     this.post.render(this.scene, this.camera, dt, 1.2);
-    this.perf.gpuEnd();
 
     const info = this.renderer.info.render;
-    this.lastCpu = performance.now() - t0;
-    this.perf.frame(this.lastDelta, this.lastCpu, info.calls, info.triangles, dt);
-    const s = this.perf.stats;
-    s.res = this.resScale; s.step = 0; s.tier = this.quality;
-    s.chunksVisible = this.world.stats.visible; s.chunksOccluded = this.world.stats.occluded; s.chunksTotal = this.world.stats.chunks;
-    s.geoms = this.renderer.info.memory.geometries; s.textures = this.renderer.info.memory.textures; s.programs = this.renderer.info.programs?.length ?? 0;
-    if (this.bench) this.benchTick(dt, info.calls, info.triangles);
+    this.perf.frame(this.lastDelta, performance.now() - t0, info.calls, info.triangles, dt);
+    const st = this.perf.stats;
+    st.chunksVisible = this.world.stats.visible; st.chunksTotal = this.world.stats.chunks;
   }
   private inp: Inp = { f: 0, r: 0, sprint: false, jump: false, jumpPressed: false, crouch: false, crouchPressed: false, yaw: 0, pitch: 0 } as Inp;
   private wcfg = { view: 1250, mid: 280, detail: 260, cables: true, night: 0, fogDen: 0 };
-  /** Acceso interno para el modo debug / herramientas de medida (no se usa en el juego normal). */
-  get internals() {
-    return {
-      renderer: this.renderer, scene: this.scene, camera: this.camera, world: this.world, player: this.player, post: this.post, sky: this.sky,
-      frame: (dt: number) => this.frame(dt), setEnv: (i: number) => this.setEnv(i), resetCamera: (yaw: number, pitch: number) => {
-        this.yaw = yaw; this.pitch = pitch; this.pivotY = 0; this.shake = 0; this.camDist = 4.2; this.fov = 58; this.roll = 0; this.dip = 0; this.bob = 0;
-        this.post.resetExposure(); this.shValidN = this.shValidF = false;
-      },
-      fog: this.fog, perf: this.perf, tierName: () => this.quality, view: () => this.cur.view,
-      stopLoop: () => { cancelAnimationFrame(this.raf); this.attract = false; this.locked = false; },
-    };
-  }
-
   private emitMovementDust(dt: number) {
     const p = this.player;
     this.dustAcc += dt;
@@ -891,7 +795,7 @@ export class Engine {
     p.time = this.time;
     p.ca = c.fx ? 0.0012 + sp * 0.0035 : 0;
     p.blur = c.fx ? sp * sp * 0.09 : 0;
-    p.sharp = c.scale < 0.99 ? 0.75 : 0.45;
+    p.sharp = 0.45;
     p.rays = c.rays ? 0.55 * e.scat * (0.6 + 0.4 * (1 - e.night)) * (e.night > 0.5 ? 0.2 : 1) : 0;
     // posición del sol en pantalla (para los haces de luz)
     const v = this.tmpV.copy(this.sunDir).multiplyScalar(800).add(this.camera.position).project(this.camera);
@@ -939,7 +843,7 @@ export class Engine {
       if (this.shDirtyN) {
         this.fitShadow(this.sun, ex, tgt, L, 0.28);
         this.shCN.copy(tgt); this.shSunN.copy(L); this.shValidN = true;
-        this.perf.shadowUpdates++;
+        this.perf.stats.shadowUpdates++;
       }
       this.shDirtyF = !this.shValidF || this.shSunF.distanceToSquared(L) > 2e-5 || Math.hypot(tgt.x - this.shCF.x, tgt.z - this.shCF.z) > fx * 0.2;
       if (this.shDirtyF) {
@@ -982,7 +886,7 @@ export class Engine {
     const eye = low ? 0.95 : 1.58;
     const target = p.pos.y + eye;
     if (this.pivotY === 0) this.pivotY = target;
-    const ky = 1 - Math.exp(-(p.onGround ? 16 : 30) * dt);
+    const ky = 1 - Math.exp(-(p.mode === "mantle" ? 11 : p.onGround ? 16 : 30) * dt);
     this.pivotY += (target - this.pivotY) * ky;
 
     // sacudida e impulso de aterrizaje (muelle amortiguado)
@@ -996,11 +900,12 @@ export class Engine {
     this.roll += (rollT - this.roll) * (1 - Math.exp(-8 * dt));
 
     // FOV por velocidad
-    const fovT = (this.fp ? 68 : 58) + 14 * clamp((p.speed - 5.5) / 5, 0, 1) + (p.vel.y < -14 ? 6 : 0);
+    this.fovKick *= Math.exp(-5 * dt);
+    const fovT = (this.fp ? 68 : 58) + 14 * clamp((p.speed - 5.5) / 5, 0, 1) + (p.vel.y < -14 ? 6 : 0) + this.fovKick;
     this.fov += (fovT - this.fov) * (1 - Math.exp(-4 * dt));
     if (Math.abs(cam.fov - this.fov) > 0.05) { cam.fov = this.fov; cam.updateProjectionMatrix(); if (this.post) this.updatePtScale(); }
 
-    this.extraPitch = p.mode === "roll" ? -1.1 * Math.sin(p.rollP * Math.PI) : 0;
+    this.extraPitch = p.mode === "roll" ? -1.1 * Math.sin(p.rollP * Math.PI) : p.mode === "mantle" ? -(p.vault ? 0.05 : 0.1) * Math.sin(p.mantleP * Math.PI) : 0;
     const cp = clamp(this.pitch + this.extraPitch, -1.5, 1.5);
     cam.rotation.set(cp + sy - this.dip * 0.05, this.yaw + sx, this.roll, "YXZ");
     const cosP = Math.cos(this.pitch);
@@ -1089,6 +994,7 @@ export class Engine {
     s.fwd[0] = -Math.sin(this.yaw) * cosP; s.fwd[1] = Math.sin(this.pitch); s.fwd[2] = -Math.cos(this.yaw) * cosP;
     s.target = target; s.vy = p.vel.y; s.open = this.openness; s.canyon = this.canyon; s.surface = this.surface(); s.night = this.envCur.night;
     s.danger = clamp((-p.vel.y - 8) / 16, 0, 1);
+    s.env = this.envIdx; s.found = this.hud.total ? this.hud.found / this.hud.total : 0; s.near = target ? clamp(1 - (best - 40) / 260, 0, 1) : 0;
     s.vel[0] = p.vel.x; s.vel[1] = p.vel.y; s.vel[2] = p.vel.z; s.yaw = this.yaw;
     this.audio.update(adt, s);
   }
@@ -1096,7 +1002,7 @@ export class Engine {
   private audioState = {
     speed: 0, height: 0, pitch: 0, onGround: true, sliding: false, wall: false, sprint: false,
     pos: [0, 0, 0] as [number, number, number], fwd: [0, 0, -1] as [number, number, number], target: null as [number, number, number] | null,
-    vy: 0, open: 0.6, canyon: 0.2, surface: 0, night: 0, danger: 0, vel: [0, 0, 0] as [number, number, number], yaw: 0,
+    vy: 0, open: 0.6, canyon: 0.2, surface: 0, night: 0, danger: 0, vel: [0, 0, 0] as [number, number, number], yaw: 0, env: 0, found: 0, near: 0,
   };
 
   private updateHud(dt: number) {
@@ -1106,7 +1012,7 @@ export class Engine {
     h.heading = ((Math.atan2(fx, -fz) * 180) / Math.PI + 360) % 360;
     h.mode = p.mode === "move" ? (p.onGround ? (p.crouching ? "agachado" : p.sprinting ? "sprint" : p.speed > 0.5 ? "carrera" : "quieto") : "aire") : p.mode === "wallrun" ? (p.wallClimb ? "trepa de pared" : "carrera en pared") : p.mode === "slide" ? "deslizamiento" : p.mode === "roll" ? "voltereta" : "trepa";
     h.envName = ENVS[this.envIdx].name;
-    h.fp = this.fp; h.res = this.resScale; h.step = 0; h.tier = this.quality;
+    h.fp = this.fp;
     this.hudFpsAcc += dt; this.hudFrames++;
     if (this.hudFpsAcc > 0.5) { h.fps = this.hudFrames / this.hudFpsAcc; this.hudFpsAcc = 0; this.hudFrames = 0; }
     let best: (typeof this.world.beacons)[number] | null = null, bd = 1e9;
