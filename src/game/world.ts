@@ -1,7 +1,8 @@
 import * as THREE from "three";
 import { mulberry32, hash2, vnoise, clamp } from "./rng";
 import { MAP_HALF, WALL_IN, PITCH, BLOCKS, makeConcrete, makeFoliage, makeBeamMaterial, makeEmissive } from "./materials";
-import { withAtmos } from "./atmosphere";
+import { withAtmos, collapseHook } from "./atmosphere";
+import { layoutSigns, buildSignMesh, signBox, type Placed } from "./story";
 import { makeTraffic, makeLampGlow } from "./cityfx";
 import { maskFaces } from "./faces";
 
@@ -481,6 +482,7 @@ export class World {
     dressFacades(b);
     await this.slice(report, 0.74, "Servicios urbanos");
     this.genUtilities(b);
+    this.genStory(b);
     this.seal(b);
     await this.slice(report, 0.8, "Mallas instanciadas");
     this.createMeshes(b);
@@ -1074,7 +1076,9 @@ export class World {
       const tex = new THREE.CanvasTexture(cv);
       tex.colorSpace = THREE.SRGBColorSpace;
       tex.anisotropy = 4;
-      return new THREE.MeshBasicMaterial({ map: tex, toneMapped: false });
+      const bm = new THREE.MeshBasicMaterial({ map: tex, toneMapped: false });
+      bm.onBeforeCompile = collapseHook; // solo se añade el desmoronamiento final: la niebla de los rótulos no cambia
+      return bm;
     });
     const SW = 26, SH = 13;
     const list = [...this.shafts];
@@ -1120,6 +1124,17 @@ export class World {
       const n0 = face === 0 || face === 2 ? plane - 0.05 : plane - 0.7, n1 = face === 0 || face === 2 ? plane + 0.7 : plane + 0.05;
       this.signVols.push(alongX ? [hu0, hy0, n0, hu1, hy1, n1] : [n0, hy0, hu0, n1, hy1, hu1]);
     });
+  }
+  /** Letreros de la historia: monolitos sobre el eje de las calles, solo en huecos libres, con colisión y una única malla. */
+  storySigns: Placed[] = [];
+  /** Final de la historia: apaga haces, tráfico y brillo de farolas (flotarían en un mundo que se deshace). */
+  hideFx = false;
+  private genStory(b: Builder) {
+    const free = (x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) => b.free(x0, y0, z0, x1, y1, z1);
+    this.storySigns = layoutSigns(this.beacons.map((bc) => ({ x: bc.pos.x, z: bc.pos.z })), free);
+    for (const p of this.storySigns) { const v = signBox(p); b.pc.push(...v); b.reserve(...v); }
+    const m = buildSignMesh(this.storySigns);
+    this.group.add(m);
   }
   private holes = new Map<Inst, Hole[]>();
   private signPos: number[] = [];
@@ -1600,6 +1615,7 @@ export class World {
    * sobre la esfera real de su malla). Los chunks se ordenan por ANILLOS de distancia (renderOrder cerca→lejos) para que el early-Z
    * de la GPU descarte el relleno de lo tapado. Cero asignaciones; si la cámara apenas se movió (< 0,5 m) y nada cambió, no se recalcula.
    */
+  setHideFx(v: boolean) { if (this.hideFx === v) return; this.hideFx = v; this.lastCfg.view = -1; if (this.fx) this.fx.traffic.visible = !v; }
   update(cam: THREE.Vector3, cfg: { view: number; mid: number; detail: number; cables: boolean; night: number; fogDen: number }) {
     const night = cfg.night > 0.04, above = cam.y > WALL_TOP, den = Math.round(cfg.fogDen * 1e6);
     const k = this.lastCfg;
@@ -1648,8 +1664,8 @@ export class World {
     const sp = this.signPos, sr = cfg.view * 1.5;
     for (let i = 0; i < this.signs.length; i++) this.signs[i].visible = Math.hypot(sp[i * 3] - cam.x, sp[i * 3 + 2] - cam.z) < sr;
     // los haces de los miradores (cilindros de 700 m) solo se dibujan dentro del rango de niebla
-    for (const bc of this.beacons) bc.beam.visible = Math.hypot(bc.pos.x - cam.x, bc.pos.z - cam.z) < cull + 60;
-    if (this.fx && this.fx.glow) this.fx.glow.visible = night;
+    for (const bc of this.beacons) bc.beam.visible = !this.hideFx && Math.hypot(bc.pos.x - cam.x, bc.pos.z - cam.z) < cull + 60;
+    if (this.fx && this.fx.glow) this.fx.glow.visible = night && !this.hideFx;
   }
 
   // ----------------------------------------------------------------- pase de sombras

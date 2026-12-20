@@ -15,6 +15,8 @@ export interface AudioState {
   pos: [number, number, number]; fwd: [number, number, number]; target: [number, number, number] | null;
   vy: number; open: number; canyon: number; surface: number; night: number; vel: [number, number, number]; yaw: number;
   env: number; found: number; near: number; // ambiente (0–3), fracción de miradores hallados (0–1), cercanía al mirador pendiente (0–1)
+  /** Historia: pitido espaciado automático (true) · retumbar del derrumbe (0–1) · silencio de ambiente y efectos (0–1, final). */
+  beepAuto: boolean; rumble: number; hush: number;
 }
 
 interface NVoice { src: AudioBufferSourceNode; f: BiquadFilterNode; g: GainNode; p: StereoPannerNode; free: number }
@@ -68,6 +70,12 @@ export class GameAudio {
   private alt = 0;       // altura suavizada (0 calle … 1 muy alto)
   private pingEvery = 32;
   private slow = 0;
+  private beepBus: GainNode;
+  private beepRev: GainNode;
+  private beepAt = 0;
+  private rumbleG: GainNode;
+  private rumbleF: BiquadFilterNode;
+  private hushApplied = 0;
   private vol = 0.9;
   muted = false;
   ready = false;
@@ -173,6 +181,15 @@ export class GameAudio {
       if (pn.positionX) { pn.positionX.value = x; pn.positionY.value = 120; pn.positionZ.value = z; }
       this.loopNoise(lp); lp.connect(pg); pg.connect(pn); pn.connect(this.ambBus);
     });
+
+    // el pitido (historia): bus propio, sin pasar por los efectos (el final lo deja solo con la música) + un poco de sala
+    this.beepBus = c.createGain(); this.beepBus.gain.value = 1; this.beepBus.connect(this.mix);
+    this.beepRev = c.createGain(); this.beepRev.gain.value = 0.3; this.beepBus.connect(this.beepRev); this.beepRev.connect(this.revIn);
+    this.beepAt = c.currentTime + 1.7; // el primero suena con los ojos aún cerrados, durante la cinemática inicial
+    // retumbar del derrumbe: un solo ruido en bucle filtrado (ganancia 0 salvo en el final del mundo)
+    this.rumbleF = c.createBiquadFilter(); this.rumbleF.type = "lowpass"; this.rumbleF.frequency.value = 90; this.rumbleF.Q.value = 0.9;
+    this.rumbleG = c.createGain(); this.rumbleG.gain.value = 0;
+    this.loopNoise(this.rumbleF); this.rumbleF.connect(this.rumbleG); this.rumbleG.connect(this.sfxBus);
 
     // sonido posicional de los miradores (HRTF)
     this.panner = c.createPanner();
@@ -378,6 +395,39 @@ export class GameAudio {
     this.noise(t, 2.2, "bandpass", 500, 3500, 0.6, 0.04, 0.9);
     this.duck(0.35, 1.2);
   }
+  /** Pitido de monitor médico (senoidal ~1 kHz, corto). Nunca se explica: en la ciudad suena de vez en cuando; en el hospital es la máquina. */
+  beep(level = 0.14, wet = 0.3) {
+    if (!this.ready) return;
+    const c = this.ctx, t = c.currentTime + 0.01;
+    this.beepRev.gain.setTargetAtTime(wet, t, 0.05);
+    for (const [f, k] of [[1000, 1], [2000, 0.1]] as [number, number][]) {
+      const o = c.createOscillator(), g = c.createGain();
+      o.type = "sine"; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(level * k, t + 0.004);
+      g.gain.setValueAtTime(level * k, t + 0.13); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+      o.connect(g); g.connect(this.beepBus); o.start(t); o.stop(t + 0.22);
+    }
+  }
+  /** Cue suave al abrirse un recuerdo: la música se aparta y entra un aire cálido. */
+  memory() {
+    const t = this.ctx.currentTime + 0.05;
+    this.duck(0.32, 2.2);
+    this.noise(t, 4.5, "bandpass", 260, 1100, 0.5, 0.05, 1.8);
+    this.tone(t, "sine", mtof(60), mtof(60), 5, 0.07, 1.2, true);
+    this.tone(t + 0.4, "sine", mtof(67), mtof(67), 5, 0.05, 1.2, true);
+    this.tone(t + 0.8, "triangle", mtof(76), mtof(76), 4.5, 0.025, 1.2, true);
+  }
+  private crack() {
+    const t = this.ctx.currentTime + 0.01, pan = (rnd() - 0.5) * 1.4;
+    this.tone(t, "sine", 70 + rnd() * 30, 26, 0.7, 0.55, 0.01, false, pan);
+    this.noise(t, 0.6, "lowpass", 900, 120, 0.7, 0.4, 0.01, false, pan);
+    this.noise(t, 0.12, "highpass", 2500, 1200, 0.8, 0.1, 0.002, false, pan);
+  }
+  /** Fin del juego: la música y el pitido se apagan despacio. */
+  fadeOut(sec: number) {
+    const t = this.ctx.currentTime;
+    this.musicBus.gain.setTargetAtTime(0, t, sec / 3); this.beepBus.gain.setTargetAtTime(0, t, sec / 3);
+  }
   click() {
     const t = this.ctx.currentTime;
     this.tone(t, "square", 300, 120, 0.06, 0.08);
@@ -437,6 +487,20 @@ export class GameAudio {
     this.slideGain.gain.setTargetAtTime(s.sliding ? clamp(0.03 + s.speed / 10 * 0.08, 0, 0.13) : 0, now, 0.06);
     this.slideF.frequency.setTargetAtTime(s.surface === 2 ? 2400 : s.surface === 0 ? 1500 : 1000, now, 0.1);
     this.wallGain.gain.setTargetAtTime(s.wall ? 0.05 : 0, now, 0.06);
+
+    // historia: silencio del final (ambiente y efectos fuera; queda la música y el pitido), retumbar y pitido espaciado
+    if (s.hush > 0 || this.hushApplied > 0) {
+      this.hushApplied = s.hush;
+      this.sfxBus.gain.setTargetAtTime(0.95 * (1 - s.hush), now, 0.4);
+      this.ambBus.gain.setTargetAtTime(0.9 * (1 - s.hush), now, 0.4);
+    }
+    this.rumbleG.gain.setTargetAtTime(s.rumble * 0.7, now, 0.25);
+    this.rumbleF.frequency.setTargetAtTime(70 + s.rumble * 110, now, 0.3);
+    if (s.beepAuto && now >= this.beepAt) {
+      this.beep(0.12 + 0.05 * s.found, 0.4);
+      this.beepAt = now + (24 - 10 * s.found) * (0.75 + 0.5 * rnd()); // cada cierto tiempo, cada vez algo más seguido
+    }
+    if (s.rumble > 0.15 && rnd() < 0.05 * s.rumble) this.crack();
 
     // parámetros lentos (5 Hz): música, reverberación, oclusión del ambiente
     this.slow += dt;

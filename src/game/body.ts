@@ -5,13 +5,13 @@ const T = 0.46; // muslo
 const S = 0.46; // pierna
 const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
 
-interface Pose {
+export interface Pose {
   hipL: number; hipR: number; knL: number; knR: number;
   shL: number; shR: number; elL: number; elR: number;
   abL: number; abR: number;
   lean: number; twist: number; hipsY: number; pitch: number; roll: number; planted: number;
 }
-const KEYS: (keyof Pose)[] = ["hipL", "hipR", "knL", "knR", "shL", "shR", "elL", "elR", "abL", "abR", "lean", "twist", "hipsY", "pitch", "roll", "planted"];
+export const POSE_KEYS: (keyof Pose)[] = ["hipL", "hipR", "knL", "knR", "shL", "shR", "elL", "elR", "abL", "abR", "lean", "twist", "hipsY", "pitch", "roll", "planted"];
 
 function wrapPi(a: number) {
   // por módulo: inmune a valores enormes/no finitos (un bucle while podía girar miles de millones de veces)
@@ -119,7 +119,50 @@ export class Body {
 
   private setIdle(t: Pose) {
     const i = this.idlePose();
-    for (const k of KEYS) t[k] = i[k];
+    for (const k of POSE_KEYS) t[k] = i[k];
+  }
+
+
+  /** Aplica la pose actual (`cur`) a las articulaciones. */
+  private applyJoints() {
+    const c = this.cur;
+    this.hpL.rotation.x = -c.hipL; this.hpR.rotation.x = -c.hipR;
+    this.knL.rotation.x = c.knL; this.knR.rotation.x = c.knR;
+    const ankL = clamp(c.hipL - c.knL, -0.6, 0.6) * 0.6 * c.planted;
+    const ankR = clamp(c.hipR - c.knR, -0.6, 0.6) * 0.6 * c.planted;
+    this.anL.rotation.x = ankL + (1 - c.planted) * 0.4; this.anR.rotation.x = ankR + (1 - c.planted) * 0.4;
+    this.hpL.rotation.z = -0.03; this.hpR.rotation.z = 0.03;
+    this.shL.rotation.x = -c.shL; this.shR.rotation.x = -c.shR;
+    this.shL.rotation.z = c.abL; this.shR.rotation.z = -c.abR;
+    this.elL.rotation.x = -c.elL; this.elR.rotation.x = -c.elR;
+    this.torso.rotation.x = c.lean;
+    this.torso.rotation.y = c.twist;
+    const plantedY = 0.125 + Math.max(T * Math.cos(c.hipL) + S * Math.cos(c.hipL - c.knL), T * Math.cos(c.hipR) + S * Math.cos(c.hipR - c.knR));
+    this.hips.position.y = c.hipsY * (1 - c.planted) + plantedY * c.planted;
+    this.hips.rotation.x = c.pitch;
+    this.hips.rotation.z = c.roll;
+
+  }
+
+  /**
+   * Pose dirigida (cinemática): escribe la pose directamente, sin Player. El cuerpo es el mismo de siempre; en primera persona
+   * se ven torso, brazos, manos y piernas (la cabeza queda oculta) tal cual.
+   */
+  cine(pos: THREE.Vector3, camYaw: number, pose: Pose) {
+    const c = this.cur;
+    for (const k of POSE_KEYS) c[k] = pose[k];
+    this.yaw = camYaw + Math.PI;
+    this.root.position.copy(pos);
+    this.root.rotation.y = this.yaw;
+    this.applyJoints();
+    this.head.rotation.set(0, 0, 0);
+    this.head.visible = false;
+    this.scarf.visible = false;
+  }
+  /** Mano derecha en mundo (para comprobar el encuadre en las pruebas). */
+  handWorld(out: THREE.Vector3, left = false) {
+    (left ? this.elL : this.elR).updateWorldMatrix(true, false);
+    return out.set(0, -0.31, 0).applyMatrix4((left ? this.elL : this.elR).matrixWorld);
   }
 
   /** Posición del ojo (cabeza) en mundo, para la cámara en primera persona. */
@@ -238,7 +281,7 @@ export class Body {
     // suavizado de pose
     const k = 1 - Math.exp(-rate * dt);
     const c = this.cur;
-    for (const key of KEYS) c[key] += (t[key] - c[key]) * k;
+    for (const key of POSE_KEYS) c[key] += (t[key] - c[key]) * k;
     if (p.mode === "roll") c.pitch = t.pitch;
     if (p.mode !== "roll" && c.pitch > Math.PI) c.pitch -= Math.PI * 2;
 
@@ -250,21 +293,7 @@ export class Body {
     // aplicar
     this.root.position.copy(p.pos);
     this.root.rotation.y = this.yaw;
-    this.hpL.rotation.x = -c.hipL; this.hpR.rotation.x = -c.hipR;
-    this.knL.rotation.x = c.knL; this.knR.rotation.x = c.knR;
-    const ankL = clamp(c.hipL - c.knL, -0.6, 0.6) * 0.6 * c.planted;
-    const ankR = clamp(c.hipR - c.knR, -0.6, 0.6) * 0.6 * c.planted;
-    this.anL.rotation.x = ankL + (1 - c.planted) * 0.4; this.anR.rotation.x = ankR + (1 - c.planted) * 0.4;
-    this.hpL.rotation.z = -0.03; this.hpR.rotation.z = 0.03;
-    this.shL.rotation.x = -c.shL; this.shR.rotation.x = -c.shR;
-    this.shL.rotation.z = c.abL; this.shR.rotation.z = -c.abR;
-    this.elL.rotation.x = -c.elL; this.elR.rotation.x = -c.elR;
-    this.torso.rotation.x = c.lean;
-    this.torso.rotation.y = c.twist;
-    const plantedY = 0.125 + Math.max(T * Math.cos(c.hipL) + S * Math.cos(c.hipL - c.knL), T * Math.cos(c.hipR) + S * Math.cos(c.hipR - c.knR));
-    this.hips.position.y = c.hipsY * (1 - c.planted) + plantedY * c.planted;
-    this.hips.rotation.x = c.pitch;
-    this.hips.rotation.z = c.roll;
+    this.applyJoints();
 
     // cabeza mira hacia donde mira la cámara
     const dy = clamp(wrapPi(camYaw + Math.PI - this.yaw), -1.0, 1.0);

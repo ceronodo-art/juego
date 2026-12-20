@@ -13,6 +13,11 @@ import { InputHub, CTX_FALL, CTX_RUN, CTX_WALL } from "./input";
 import { prefs } from "./prefs";
 import { TRAFFIC_UNIFORMS } from "./cityfx";
 import { clamp } from "./rng";
+import { COLLAPSE } from "./atmosphere";
+import { StoryFX } from "./storyfx";
+import { introFrame, INTRO_DUR } from "./intro";
+import { Finale, EYE, YAW_FRONT, YAW_MACHINE, YAW_WINDOW, PITCH_MACHINE, PITCH_WINDOW } from "./finale";
+import { MEMORIES } from "./story";
 
 export type Quality = QualityId;
 
@@ -21,9 +26,19 @@ export interface HudData {
   targetDist: number; targetArrow: number; targetName: string; mode: string;
   envName: string; fps: number; fp: boolean; muted: boolean; volume: number;
 }
+/** Fases de la historia: cinemática inicial → juego → recuerdo de un faro → derrumbe → hospital (cinemática final) → fin. */
+export type StoryMode = "intro" | "play" | "memory" | "collapse" | "finale" | "end";
 export interface Callbacks {
   onToast: (title: string, sub?: string) => void;
   onLock: (locked: boolean) => void;
+  onStory: (mode: StoryMode) => void;
+}
+const sm01 = (x: number) => { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); };
+/** Curva por tramos suavizada entre puntos [t, valor]. */
+function kf(t: number, pts: number[][]): number {
+  if (t <= pts[0][0]) return pts[0][1];
+  for (let i = 1; i < pts.length; i++) if (t <= pts[i][0]) return pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * sm01((t - pts[i - 1][0]) / (pts[i][0] - pts[i - 1][0]));
+  return pts[pts.length - 1][1];
 }
 interface Env {
   name: string; elev: number; az: number; sunI: number; hemiI: number; fogMul: number; night: number; sunSize: number; exposure: number; envI: number;
@@ -248,6 +263,21 @@ export class Engine {
   private lastDelta = 16.7;
   attract = true;
 
+  // historia
+  story: StoryMode = "intro";
+  private storyStarted = false;
+  private storyT = 0;
+  private fx!: StoryFX;
+  private finale: Finale | null = null;
+  private memFinal = false;
+  private memName = "";
+  private memN = 0;
+  private beatT = 0;
+  private rumble = 0;
+  private hush = 0;
+  private baseYaw = 0;
+  private introRise = 0;
+
   private time = 0;
   private lastSafe = new THREE.Vector3();
   private safeT = 0;
@@ -344,6 +374,8 @@ export class Engine {
     this.motes = new MoteField(TIERS.ultra.motes);
     this.scene.add(this.motes.points);
     this.makeBlimps();
+    this.fx = new StoryFX(this.container);
+    this.finale = new Finale(this.shadowsOn);
 
     this.applyStep();
     this.applyEnv(true);
@@ -356,7 +388,7 @@ export class Engine {
     renderer.domElement.addEventListener("webglcontextlost", this.onCtxLost);
     renderer.domElement.addEventListener("webglcontextrestored", this.onCtxRestored);
     this.input.actions = {
-      camera: () => this.toggleCamera(), env: () => this.cycleEnv(), mute: () => this.toggleMute(), respawn: () => this.doRespawn(),
+      camera: () => { if (this.story === "play") this.toggleCamera(); }, env: () => { if (this.story === "play") this.cycleEnv(); }, mute: () => this.toggleMute(), respawn: () => { if (this.story === "play") this.doRespawn(); },
       pause: () => this.pause(), resume: () => this.play(),
       jump: () => { this.jumpPressed = true; }, slide: () => { this.crouchPressed = true; },
     };
@@ -381,6 +413,13 @@ export class Engine {
     try { await this.renderer.compileAsync(this.scene, this.camera); } catch { /* fallback síncrono en el primer frame */ }
     this.renderer.setRenderTarget(null);
     for (const o of hidden) o.visible = false;
+    // la habitación del final (escena aparte): sus shaders y su mapa de sombras estático se preparan ahora, para que el final no tenga tirones
+    try { await this.renderer.compileAsync(this.finale!.scene, this.camera); } catch { /* se compila en el primer frame */ }
+    this.renderer.setRenderTarget(this.post.sceneRT);
+    this.camera.position.copy(EYE); this.camera.rotation.set(0.1, YAW_FRONT, 0, "YXZ"); this.camera.updateMatrixWorld();
+    if (this.shadowsOn) { this.finale!.sun.shadow.needsUpdate = true; this.renderer.shadowMap.needsUpdate = true; }
+    this.renderer.render(this.finale!.scene, this.camera);
+    this.renderer.setRenderTarget(null);
     this.world.finishWarm();
     report?.(0.95, "Primer frame");
     this.frameWarm();
@@ -429,12 +468,14 @@ export class Engine {
   }
   /** Entrar en juego con ratón (pointer lock, exactamente como antes). */
   lock() {
+    this.beginStory();
     this.container.requestPointerLock?.();
     this.ensureAudio();
     this.audio?.setPaused(false);
   }
   /** Entrar en juego SIN pointer lock (táctil / mando). Debe llamarse desde un gesto del usuario para desbloquear el audio. */
   play() {
+    this.beginStory();
     this.ensureAudio();
     this.audio?.setPaused(false);
     this.setLocked(true);
@@ -445,6 +486,15 @@ export class Engine {
     if (touch) this.play(); else this.lock();
   }
   private pauseT = -1e9;
+  /** Primera entrada: empieza la cinemática inicial con los ojos cerrados (el pitido suena antes de abrirlos). */
+  private beginStory() {
+    if (this.storyStarted) return;
+    this.storyStarted = true;
+    this.attract = false;
+    this.fx.setLids(0);
+    this.setStory("intro");
+  }
+  private setStory(m: StoryMode) { this.story = m; this.storyT = 0; this.cb.onStory(m); }
   pause() {
     this.pauseT = performance.now();
     if (document.pointerLockElement === this.container) document.exitPointerLock?.();
@@ -460,11 +510,12 @@ export class Engine {
   }
   private onLockChange = () => {
     this.plocked = document.pointerLockElement === this.container;
+    if (this.story === "end") return; // fin del juego: el cursor vuelve para el botón de reinicio, sin menú de pausa
     if (this.plocked) this.setLocked(true);
     else if (this.locked) this.setLocked(false);
   };
   private onMouse = (e: MouseEvent) => {
-    if (!this.plocked) return;
+    if (!this.plocked || this.story === "intro") return;
     this.yaw -= e.movementX * 0.0022;
     this.pitch = clamp(this.pitch - e.movementY * 0.0022, -1.45, 1.45);
   };
@@ -476,10 +527,10 @@ export class Engine {
     this.keys.add(e.code);
     if (e.code === "Space") this.jumpPressed = true;
     if (e.code === "KeyC" || e.code === "ControlLeft") this.crouchPressed = true;
-    if (e.code === "KeyV") this.toggleCamera();
-    if (e.code === "KeyT") this.cycleEnv();
+    if (e.code === "KeyV" && this.story === "play") this.toggleCamera();
+    if (e.code === "KeyT" && this.story === "play") this.cycleEnv();
     if (e.code === "KeyM") this.toggleMute();
-    if (e.code === "KeyR") this.doRespawn();
+    if (e.code === "KeyR" && this.story === "play") this.doRespawn();
     if (e.code === "Minus" || e.code === "NumpadSubtract") this.setVolume(this.volume - 0.1);
     if (e.code === "Equal" || e.code === "NumpadAdd") this.setVolume(this.volume + 0.1);
   };
@@ -700,7 +751,10 @@ export class Engine {
     this.renderer.info.reset();
     this.time += dt;
     shared.uTime.value = this.time;
+    if (this.story === "finale" || this.story === "end") { this.frameFinale(dt, t0); return; }
     const p = this.player;
+    const sp = this.story, cine = sp === "intro" && this.storyStarted;
+    if (this.storyStarted) this.storyT += dt;
 
     // entrada
     const k = this.keys;
@@ -708,7 +762,7 @@ export class Engine {
     hub.pollPad(dt, this.locked); // mando (solo cuesta algo si hay uno conectado)
     if (this.locked) { // cámara táctil/mando: se consume UNA vez por frame (aceleración + suavizado mínimo)
       hub.consumeLook(dt);
-      if (hub.dYaw !== 0 || hub.dPitch !== 0) { this.yaw += hub.dYaw; this.pitch = clamp(this.pitch + hub.dPitch, -1.45, 1.45); }
+      if (!cine && (hub.dYaw !== 0 || hub.dPitch !== 0)) { this.yaw += hub.dYaw; this.pitch = clamp(this.pitch + hub.dPitch, -1.45, 1.45); }
     }
     // teclado + analógico (táctil/mando): con solo teclado, hub.* vale 0 y el resultado es idéntico al de siempre
     const kf = (k.has("KeyW") || k.has("ArrowUp") ? 1 : 0) - (k.has("KeyS") || k.has("ArrowDown") ? 1 : 0);
@@ -716,14 +770,15 @@ export class Engine {
     const f = hub.touchF === 0 && hub.padF === 0 ? kf : clamp(kf + hub.touchF + hub.padF, -1, 1);
     const r = hub.touchR === 0 && hub.padR === 0 ? kr : clamp(kr + hub.touchR + hub.padR, -1, 1);
     const inp = this.inp;
-    inp.f = f; inp.r = r; inp.sprint = k.has("ShiftLeft") || k.has("ShiftRight") || hub.touchSprint || hub.padSprint;
-    inp.jump = k.has("Space") || hub.jumpHeld; inp.jumpPressed = this.jumpPressed;
-    inp.crouch = k.has("KeyC") || k.has("ControlLeft") || hub.crouchHeld; inp.crouchPressed = this.crouchPressed;
+    const still = this.storyStarted && sp !== "play"; // cinemáticas, recuerdos y derrumbe: sin entrada de movimiento (solo se puede mirar)
+    inp.f = still ? 0 : f; inp.r = still ? 0 : r; inp.sprint = !still && (k.has("ShiftLeft") || k.has("ShiftRight") || hub.touchSprint || hub.padSprint);
+    inp.jump = !still && (k.has("Space") || hub.jumpHeld); inp.jumpPressed = !still && this.jumpPressed;
+    inp.crouch = !still && (k.has("KeyC") || k.has("ControlLeft") || hub.crouchHeld); inp.crouchPressed = !still && this.crouchPressed;
     inp.yaw = this.yaw; inp.pitch = this.pitch;
     this.jumpPressed = false; this.crouchPressed = false; hub.jumpLatch = false; hub.crouchLatch = false;
 
     if (this.attract) this.yaw += dt * 0.06;
-    if (this.locked) {
+    if (this.locked && !cine) {
       // subpasos de física solo cuando el frame es largo (<54 fps): estabilidad sin cambiar la sensación a 60 fps
       const sub = dt > 0.0185 ? Math.ceil(dt / 0.0185) : 1;
       const h = dt / sub;
@@ -736,7 +791,7 @@ export class Engine {
         if (this.safeT > 1.0) { this.safeT = 0; this.lastSafe.copy(p.pos); }
       } else this.safeT = 0;
       if (this.world.outside(p.pos)) p.respawn(this.lastSafe, this.yaw); // último recurso: físicamente no se puede salir del recinto
-      this.checkBeacons();
+      if (sp === "play") this.checkBeacons();
       // contexto para la UI táctil (solo resalta) + háptica de wallrun
       let bits = 0;
       if (p.mode === "wallrun") bits = CTX_WALL;
@@ -747,8 +802,13 @@ export class Engine {
       this.prevMode = p.mode;
     }
 
-    this.body.update(dt, p, this.yaw, this.pitch, this.fp, this.time);
-    this.updateCamera(dt, inp);
+    if (cine) this.stepIntro();
+    else {
+      if (sp === "memory") this.stepMemory(dt);
+      else if (sp === "collapse") this.stepCollapse(dt);
+      this.body.update(dt, p, this.yaw, this.pitch, this.fp, this.time);
+      this.updateCamera(dt, inp);
+    }
     this.camera.updateMatrixWorld();
     this.puffs.update(dt);
     this.emitMovementDust(dt);
@@ -773,7 +833,7 @@ export class Engine {
     wc.view = this.cur.view; wc.mid = this.cur.mid; wc.detail = this.cur.detail; wc.cables = this.tier.cables; wc.night = this.envCur.night; wc.fogDen = this.fog.density;
     this.world.update(this.camera.position, wc);
     this.renderShadows();
-    if (this.world.fx) this.world.fx.traffic.geometry.setDrawRange(0, Math.floor(this.tier.traffic * 2800) & ~1);
+    if (this.world.fx && !this.world.hideFx) this.world.fx.traffic.geometry.setDrawRange(0, Math.floor(this.tier.traffic * 2800) & ~1);
 
     this.updatePost(dt);
     this.updateAudio(dt);
@@ -869,6 +929,11 @@ export class Engine {
     const p = this.player, low = p.mode === "slide" || p.mode === "roll" || p.crouching;
     shared.uCapA.value.set(p.pos.x, p.pos.y + 0.32, p.pos.z);
     shared.uCapB.value.set(p.pos.x, p.pos.y + (low ? 0.75 : 1.5), p.pos.z);
+    if (this.story === "intro" && this.storyStarted) { // tumbado: cápsula horizontal; sentado/en cuclillas: baja
+      const r = this.introRise, fx = -Math.sin(this.baseYaw), fz = -Math.cos(this.baseYaw);
+      if (r < 0.7) { shared.uCapA.value.set(p.pos.x + fx * 0.9, 0.28, p.pos.z + fz * 0.9); shared.uCapB.value.set(p.pos.x - fx * 0.55, 0.28, p.pos.z - fz * 0.55); }
+      else shared.uCapB.value.set(p.pos.x, p.pos.y + (r < 1.5 ? 0.6 : r < 2.5 ? 0.85 : 1.5), p.pos.z);
+    }
     shared.uCapR.value = this.envCur.sunI * (this.envCur.elev > -0.02 ? 1 : 0) > 0.05 ? 0.3 : 0;
   }
 
@@ -960,12 +1025,149 @@ export class Engine {
         b.found = true; found++;
         (b.mat.uniforms.uColor.value as THREE.Color).set(0.25, 0.9, 1.0);
         this.audio?.discover(); this.input.haptic("discover");
-        const total = this.world.beacons.length;
-        this.cb.onToast(`MIRADOR ${found}/${total}`, found === total ? "Has visto la ciudad entera. Ahora solo disfruta." : b.name);
+        this.hud.found = found;
+        this.beginMemory(found, b.name);
       }
     }
     this.hud.found = found;
   }
+
+  // ------------------------------------------------------------------ historia: introducción, recuerdos, derrumbe y final
+  /** Cinemática inicial: se tumba en mitad de la calle, abre los ojos, mira a su alrededor, se incorpora y queda de pie. Todo es la misma malla del jugador en 1ª persona. */
+  private stepIntro() {
+    const t = this.storyT, p = this.player;
+    if (this.baseYaw === 0) this.baseYaw = this.world.spawnYaw;
+    const f = introFrame(t);
+    this.introRise = f.rise;
+    p.pos.copy(this.world.spawn); p.vel.set(0, 0, 0);
+    this.body.cine(p.pos, this.baseYaw, f.pose);
+    this.fp = true;
+    this.yaw = this.baseYaw + f.yaw; this.pitch = f.pitch;
+    const cam = this.camera;
+    this.body.headWorld(this.tmpV);
+    cam.position.set(this.tmpV.x - Math.sin(this.yaw) * 0.09, this.tmpV.y + 0.03, this.tmpV.z - Math.cos(this.yaw) * 0.09);
+    cam.rotation.set(f.pitch, this.yaw, f.roll, "YXZ");
+    if (cam.fov !== 66) { cam.fov = 66; this.fov = 66; cam.updateProjectionMatrix(); this.updatePtScale(); }
+    this.fx.setLids(f.eyes);
+    this.post.p.defocus = f.defocus;
+    if (t >= INTRO_DUR) this.endIntro();
+  }
+  private endIntro() {
+    this.fx.setLids(null);
+    this.post.p.defocus = 0;
+    this.player.respawn(this.world.spawn, this.yaw);
+    this.pitch = clamp(this.pitch, -0.3, 0.5);
+    this.fp = false; this.camDist = 0.7; // el juego se libera: la cámara se aleja suavemente a su sitio de siempre
+    this.pivotY = 0;
+    this.lastSafe.copy(this.world.spawn);
+    this.setStory("play");
+  }
+
+  /** Un recuerdo corto por faro (el último, el faro del recuerdo, desencadena el derrumbe). */
+  private beginMemory(n: number, name: string) {
+    this.memN = n; this.memName = name;
+    this.memFinal = n >= this.world.beacons.length;
+    this.fx.loadMemory(Math.min(n, MEMORIES.length) - 1);
+    this.audio?.memory();
+    this.setStory("memory");
+  }
+  private stepMemory(dt: number) {
+    const t = this.storyT, dur = this.memFinal ? 10.5 : 9;
+    const a = kf(t, [[0.5, 0], [2.2, 0.96], [dur - 2.6, 0.96], [dur, 0]]);
+    this.fx.setMemory(a, t / dur);
+    if (this.memFinal) { // el mundo empieza a ceder detrás del recuerdo
+      const u = clamp((t - 3.5) / (dur - 3.5), 0, 1);
+      this.rumble = u * 0.5; this.shake = Math.max(this.shake, u * 0.35);
+    }
+    void dt;
+    if (t >= dur) {
+      this.fx.setMemory(0, 0);
+      if (this.memFinal) this.beginCollapse();
+      else {
+        this.setStory("play");
+        this.cb.onToast(`FARO ${this.memN}/${this.world.beacons.length}`, this.memName);
+      }
+    }
+  }
+
+  private beginCollapse() {
+    this.world.setHideFx(true);
+    for (const b of this.blimps) b.g.visible = false;
+    COLLAPSE.uCollO.value.copy(this.player.pos);
+    COLLAPSE.uColl.value.set(1, 900, 110, 30);
+    this.beatT = 2.5;
+    this.setStory("collapse");
+  }
+  private stepCollapse(dt: number) {
+    const t = this.storyT, DUR = 17.5;
+    const u = clamp(t / 15, 0, 1);
+    COLLAPSE.uColl.value.y = 900 * Math.pow(1 - u, 1.25) - 140 * u;
+    this.rumble = 0.5 + 0.5 * u;
+    this.shake = Math.max(this.shake, 0.25 + 0.6 * u);
+    this.fx.setWhite(sm01((t - 11.5) / 5.2));
+    // polvo que sube alrededor
+    if (Math.random() < 0.5) {
+      const c = this.camera.position, a = Math.random() * 6.283, r = 3 + Math.random() * 14;
+      this.puffs.spawn(c.x + Math.cos(a) * r, c.y - 2 + Math.random() * 6, c.z + Math.sin(a) * r, (Math.random() - 0.5) * 2, 1 + Math.random() * 3, (Math.random() - 0.5) * 2, 1.6 + Math.random(), 0.7 + Math.random() * 1.2, 0.3);
+    }
+    // el pitido se vuelve regular: el mismo compás que tendrá la máquina
+    this.beatT -= dt;
+    if (this.beatT <= 0) { this.beatT += 1.05; this.audio?.beep(0.1 + 0.12 * u, 0.3); }
+    if (t >= DUR) this.enterFinale();
+  }
+
+  private enterFinale() {
+    COLLAPSE.uColl.value.x = 0;
+    this.rumble = 0;
+    const cam = this.camera;
+    cam.fov = 62; cam.updateProjectionMatrix(); this.updatePtScale();
+    const p = this.post.p;
+    p.bloomI = 0.7; p.sat = 1.04; p.rays = 0; p.ca = 0; p.blur = 0; p.sharp = 0.3; p.vig = 0.4; p.defocus = 1; p.bias = 1.0; p.auto = 1;
+    p.shadowTint.setRGB(0, 0.012, 0.03); p.highTint.setRGB(0.03, 0.012, -0.015);
+    this.post.resetExposure();
+    this.renderer.toneMappingExposure = 1.0;
+    this.fx.setLids(0);
+    this.beatT = 1.2;
+    this.setStory("finale");
+  }
+
+  /** Cinemática final: abre los ojos en el hospital. Techo → máquina (izquierda) → atardecer en la ventana (derecha). Sin una sola frase. */
+  private frameFinale(dt: number, t0: number) {
+    const t = this.storyT += dt, fin = this.finale!;
+    if (this.story === "end") {
+      this.updateAudio(dt);
+      if (t > 3 && !this.endShown) { this.endShown = true; this.fx.showEnd(); }
+      return;
+    }
+    // un latido cada 1,05 s: el pitido y el pico en el monitor, a la vez
+    this.beatT -= dt;
+    if (this.beatT <= 0) { this.beatT += 1.05; this.audio?.beep(0.22, 0.12); fin.beat(); }
+    this.hush = sm01(t / 2.5);
+    this.fx.setWhite(1 - sm01(t / 1.8));
+    const eyes = kf(t, [[5, 0], [6.8, 0.45], [7.5, 0.45], [7.9, 0.1], [8.4, 0.1], [11, 1]]);
+    this.fx.setLids(eyes);
+    this.post.p.defocus = kf(t, [[5, 1], [8, 0.9], [11, 0.5], [15, 0]]);
+    const yaw = kf(t, [[0, YAW_FRONT], [14, YAW_FRONT], [19, YAW_MACHINE], [26, YAW_MACHINE], [33, YAW_WINDOW]]) + Math.sin(t * 0.35) * 0.012;
+    const pitch = kf(t, [[0, 0.8], [8, 0.8], [13.5, 0.06], [14, 0.06], [19, PITCH_MACHINE], [26, PITCH_MACHINE], [33, PITCH_WINDOW]]) + Math.sin(t * 1.2) * 0.006;
+    const roll = kf(t, [[14, 0], [19, -0.05], [26, -0.04], [33, 0]]);
+    this.yaw = yaw; this.pitch = pitch;
+    const cam = this.camera;
+    cam.position.set(EYE.x, EYE.y + Math.sin(t * 1.2) * 0.004, EYE.z);
+    cam.rotation.set(pitch, yaw, roll, "YXZ");
+    const fov = kf(t, [[33, 62], [52, 57]]);
+    if (Math.abs(cam.fov - fov) > 0.02) { cam.fov = fov; cam.updateProjectionMatrix(); this.updatePtScale(); }
+    cam.updateMatrixWorld();
+    // final: se funde a negro mientras la música sigue
+    this.fx.setBlack(sm01((t - 50) / 6));
+    this.post.p.time = this.time;
+    fin.update(t, dt);
+    this.updateAudio(dt);
+    this.post.render(fin.scene, cam, dt, 1.2);
+    const info = this.renderer.info.render;
+    this.perf.frame(this.lastDelta, performance.now() - t0, info.calls, info.triangles, dt);
+    if (t >= 57) { this.audio?.fadeOut(9); this.setStory("end"); this.endShown = false; }
+  }
+  private endShown = false;
 
   /** Mide la apertura del espacio (calle ancha vs cañón de torres) con 8 consultas AABB baratas a ~6 Hz. */
   private probeSpace() {
@@ -992,7 +1194,7 @@ export class Engine {
     if (this.audioAcc < 0.05) return; // parámetros de audio a 20 Hz (no se crean eventos de automatización cada frame)
     const adt = this.audioAcc; this.audioAcc = 0;
     this.probeAcc += adt;
-    if (this.probeAcc > 0.16) { this.probeAcc = 0; this.probeSpace(); }
+    if (this.probeAcc > 0.16) { this.probeAcc = 0; if (this.story !== "finale" && this.story !== "end") this.probeSpace(); }
     const p = this.player;
     let target: [number, number, number] | null = null;
     let best = 1e9;
@@ -1009,6 +1211,12 @@ export class Engine {
     s.target = target; s.vy = p.vel.y; s.open = this.openness; s.canyon = this.canyon; s.surface = this.surface(); s.night = this.envCur.night;
     s.env = this.envIdx; s.found = this.hud.total ? this.hud.found / this.hud.total : 0; s.near = target ? clamp(1 - (best - 40) / 260, 0, 1) : 0;
     s.vel[0] = p.vel.x; s.vel[1] = p.vel.y; s.vel[2] = p.vel.z; s.yaw = this.yaw;
+    s.beepAuto = this.story === "play" || this.story === "memory" || this.story === "intro"; s.rumble = this.rumble; s.hush = this.hush;
+    if (this.story === "finale" || this.story === "end") { // hospital: nada se mueve; solo la máquina y la música
+      s.speed = 0; s.height = 0; s.onGround = true; s.sliding = s.wall = s.sprint = false; s.vy = 0; s.vel[0] = s.vel[1] = s.vel[2] = 0;
+      s.target = null; s.near = 0; s.open = 0.35; s.canyon = 0; s.surface = 1; s.night = 0; s.env = 0; s.found = 1;
+      s.pos[0] = EYE.x; s.pos[1] = EYE.y; s.pos[2] = EYE.z;
+    }
     this.audio.update(adt, s);
   }
   private probeAcc = 0;
@@ -1016,6 +1224,7 @@ export class Engine {
     speed: 0, height: 0, pitch: 0, onGround: true, sliding: false, wall: false, sprint: false,
     pos: [0, 0, 0] as [number, number, number], fwd: [0, 0, -1] as [number, number, number], target: null as [number, number, number] | null,
     vy: 0, open: 0.6, canyon: 0.2, surface: 0, night: 0, vel: [0, 0, 0] as [number, number, number], yaw: 0, env: 0, found: 0, near: 0,
+    beepAuto: true, rumble: 0, hush: 0,
   };
 
   private updateHud(dt: number) {
@@ -1038,7 +1247,7 @@ export class Engine {
       const ta = Math.atan2(best.pos.x - p.pos.x, best.pos.z - p.pos.z);
       const fa = Math.atan2(fx, fz);
       h.targetArrow = -wrapPi(ta - fa);
-      h.targetDist = bd; h.targetName = best.name;
+      h.targetDist = bd; h.targetName = h.found >= h.total - 1 ? "Faro del recuerdo" : best.name;
     } else { h.targetDist = -1; h.targetName = ""; }
   }
 
@@ -1060,6 +1269,7 @@ export class Engine {
     window.removeEventListener("wheel", this.onWheel);
     window.removeEventListener("blur", this.onBlur);
     if (document.pointerLockElement === this.container) document.exitPointerLock();
+    this.fx?.dispose(); this.finale?.dispose();
     this.audio?.ctx.close().catch(() => {});
     this.post?.dispose();
     this.envRT?.dispose(); this.pmrem?.dispose();

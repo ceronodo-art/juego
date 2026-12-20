@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { Engine, HudData, Quality } from "./game/engine";
+import type { Engine, HudData, Quality, StoryMode } from "./game/engine";
 import type { PerfStats } from "./game/perf";
 import type { TouchControls } from "./touch/controls";
 import ControlsPanel from "./components/ControlsPanel";
@@ -97,10 +97,13 @@ export default function App() {
   const [panel, setPanel] = useState(false);
   const [editing, setEditing] = useState(false);
   const [engineOn, setEngineOn] = useState(false);
+  const [story, setStory] = useState<StoryMode>("intro");
   const touchRef = useRef<TouchControls | null>(null);
   const hudKey = useRef("");
   const phaseRef = useRef<Phase>(phase);
   phaseRef.current = phase;
+  const storyRef = useRef<StoryMode>(story);
+  storyRef.current = story;
   const perfOnRef = useRef(false);
   perfOnRef.current = perfOn;
   const started = useRef(false);
@@ -116,6 +119,7 @@ export default function App() {
           if (locked) { started.current = true; setPhase("playing"); }
           else if (started.current) setPhase("paused");
         },
+        onStory: (m) => setStory(m),
       });
       let lastP = 0;
       await eng.init((f, label) => { const n = performance.now(); if (n - lastP > 60 || f >= 1) { lastP = n; setProg({ f, label }); } });
@@ -160,17 +164,17 @@ export default function App() {
       tc = new TouchControls(eng.input, { onPause: () => eng.pause(), onEditDone: () => setEditing(false) });
       touchRef.current = tc; eng.attachTouchUI(tc);
       tc.setMuted(eng.hud.muted);
-      tc.setActive(phaseRef.current === "playing");
-      if (phaseRef.current === "playing") tc.showTutorial();
+      tc.setActive(phaseRef.current === "playing" && storyRef.current === "play");
+      if (phaseRef.current === "playing" && storyRef.current === "play") tc.showTutorial();
     })();
     return () => { dead = true; tc?.destroy(); touchRef.current = null; engineRef.current?.attachTouchUI(null); };
   }, [engineOn, touchOn]);
   useEffect(() => {
     const tc = touchRef.current;
     if (!tc) return;
-    tc.setActive(phase === "playing");
-    if (phase === "playing") tc.showTutorial();
-  }, [phase]);
+    tc.setActive(phase === "playing" && story === "play");
+    if (phase === "playing" && story === "play") tc.showTutorial();
+  }, [phase, story]);
   useEffect(() => { touchRef.current?.setEditing(editing); }, [editing]);
   useEffect(() => { // la pantalla no se apaga mientras juegas (móvil)
     if (phase !== "playing" || !touchOn) return;
@@ -202,7 +206,7 @@ export default function App() {
 
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
-      if (e.code === "KeyH" && phaseRef.current === "playing") setHelp((h) => !h);
+      if (e.code === "KeyH" && phaseRef.current === "playing" && storyRef.current === "play") setHelp((h) => !h);
       if (e.code === "F3") { e.preventDefault(); setPerfOn((v) => !v); }
     };
     window.addEventListener("keydown", k);
@@ -211,7 +215,7 @@ export default function App() {
 
   useEffect(() => () => { engineRef.current?.dispose(); engineRef.current = null; }, []);
 
-  const showHud = phase === "playing" || phase === "paused";
+  const showHud = (phase === "playing" || phase === "paused") && story === "play";
   const speedKmh = hud ? Math.round(hud.speed * 3.6) : 0;
 
   return (
@@ -226,7 +230,7 @@ export default function App() {
             {hud.targetDist >= 0 && (
               <div className="flex items-center gap-3 border border-white/20 bg-black/35 px-3 py-1 text-xs">
                 <span className="inline-block text-lg leading-none text-[#ff9a3c]" style={{ transform: `rotate(${(hud.targetArrow * 180) / Math.PI}deg)` }}>▲</span>
-                <span className="uppercase tracking-widest text-white/60">Mirador</span>
+                <span className="uppercase tracking-widest text-white/60">Faro</span>
                 <span className="font-bold">{hud.targetName}</span>
                 <span className="text-[#ff9a3c]">{Math.round(hud.targetDist)} m</span>
               </div>
@@ -234,7 +238,7 @@ export default function App() {
           </div>
 
           <div className="pointer-events-none absolute right-[max(1.25rem,env(safe-area-inset-right))] top-[max(1rem,env(safe-area-inset-top))] text-right text-xs uppercase tracking-widest">
-            <div className="text-white/50">Miradores</div>
+            <div className="text-white/50">Faros</div>
             <div className="text-3xl font-black leading-none text-[#ff6a2b]">{hud.found}<span className="text-white/40">/{hud.total}</span></div>
             <div className="mt-2 text-white/60">{hud.envName}</div>
             <div className="mt-1 text-[10px] text-white/35">{Math.round(hud.fps)} fps · vol {Math.round(hud.volume * 100)}%</div>
@@ -287,7 +291,7 @@ export default function App() {
             </h1>
             <p className="mt-5 max-w-xl text-sm leading-relaxed text-white/65">
               Una ciudad brutalista de 2,3 km, vacía y silenciosa. Corre, trepa y salta por sus azoteas, viaductos y torres mientras una música
-              generativa reacciona a tu velocidad, a tu altura y a hacia dónde miras. Encuentra los miradores y quédate a contemplar.
+              generativa reacciona a tu velocidad, a tu altura y a hacia dónde miras. Encuentra los doce faros y quédate a contemplar.
             </p>
 
             {phase === "select" && (
@@ -343,7 +347,7 @@ export default function App() {
               <div className="inline-block bg-[#ff6a2b] px-10 py-3 text-base font-black uppercase tracking-[0.4em] text-black">{touchOn ? "Toca para jugar" : "Clic para jugar"}</div>
               <button onClick={(e) => { e.stopPropagation(); setPanel(true); }} className="min-h-11 border border-white/40 bg-black/40 px-5 text-xs uppercase tracking-[0.3em] text-white/85">Ajustes de control</button>
             </div>
-            <div className="mt-3 text-[11px] text-white/45">Usa auriculares: el sonido es espacial. Un haz de luz naranja marca el mirador más cercano.</div>
+            <div className="mt-3 text-[11px] text-white/45">Usa auriculares: el sonido es espacial. Un haz de luz naranja marca el faro más cercano.</div>
           </div>
         </div>
       )}

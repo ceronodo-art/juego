@@ -16,6 +16,19 @@ export const ATMOS = {
   uFogDen: { value: 0.001 }, // densidad exp² base (para materiales propios sin chunk de niebla)
 };
 
+/**
+ * Desmoronamiento final (historia). x = activo (0/1), y = radio del frente (m), z = irregularidad del borde (m), w = ancho del borde incandescente (m).
+ * Se evalúa en el fragmento de niebla: cuando x = 0 es un solo salto uniforme (coste ≈ 0).
+ */
+export const COLLAPSE = {
+  uColl: { value: new THREE.Vector4(0, 0, 0, 0) },
+  uCollO: { value: new THREE.Vector3() },
+};
+export function collapseHook(sh: { uniforms: Record<string, THREE.IUniform> }) {
+  sh.uniforms.uColl = COLLAPSE.uColl;
+  sh.uniforms.uCollO = COLLAPSE.uCollO;
+}
+
 THREE.ShaderChunk.fog_pars_vertex = /* glsl */ `
 #ifdef USE_FOG
   varying float vFogDepth;
@@ -34,6 +47,8 @@ THREE.ShaderChunk.fog_pars_fragment = /* glsl */ `
   varying float vFogDepth;
   varying vec3 vFogRay;
   uniform vec4 uFogH;
+  uniform vec4 uColl;
+  uniform vec3 uCollO;
   uniform vec3 uFogSunDir;
   uniform vec3 uFogSunCol;
   #ifdef FOG_EXP2
@@ -58,6 +73,16 @@ THREE.ShaderChunk.fog_fragment = /* glsl */ `
     }
     float fogFactor = 1.0 - exp(-fgTau);
     vec3 fgCol = fogColor + uFogSunCol * (pow(max(dot(fgRd, uFogSunDir), 0.0), 6.0) * uFogH.z);
+    if (uColl.x > 0.5) {
+      // el mundo se deshace en cubos de 3 m desde el horizonte hacia dentro (y por arriba antes que por abajo) con un borde incandescente
+      vec3 cw = cameraPosition + fgRd * fgT;
+      vec3 cell = floor((cw + vec3(0.0, 1.5, 0.0)) / 3.0);
+      float ch = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))) * 43758.5453);
+      float dm = length(cw.xz - uCollO.xz) + max(cw.y, 0.0) * 0.35 - (uColl.y + (ch - 0.5) * uColl.z);
+      if (dm > 0.0) discard;
+      float bd = 1.0 - smoothstep(0.0, uColl.w, -dm);
+      gl_FragColor.rgb += vec3(2.6, 1.9, 1.2) * bd * bd;
+    }
   #else
     float fogFactor = smoothstep(fogNear, fogFar, vFogDepth);
     vec3 fgCol = fogColor;
@@ -70,6 +95,7 @@ export function atmos(sh: { uniforms: Record<string, THREE.IUniform> }) {
   sh.uniforms.uFogH = ATMOS.uFogH;
   sh.uniforms.uFogSunDir = ATMOS.uFogSunDir;
   sh.uniforms.uFogSunCol = ATMOS.uFogSunCol;
+  collapseHook(sh);
 }
 
 /** Material estándar con atmósfera (blimps, cuerpo, utilería lejana…). */

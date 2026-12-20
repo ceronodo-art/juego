@@ -80,7 +80,7 @@ uniform sampler2D tScene; uniform sampler2D tBloom; uniform sampler2D tRays; uni
 uniform vec2 uTexel; uniform float uAspect; uniform float uTime;
 uniform float uBloomI; uniform float uRays; uniform vec3 uSun; // xy = uv del sol, z = visibilidad
 uniform float uSharp; uniform float uCA; uniform float uBlur; uniform float uVig; uniform float uGrain;
-uniform float uSat; uniform float uContrast; uniform vec3 uShadowTint; uniform vec3 uHighTint; uniform float uAuto;
+uniform float uDefocus; uniform float uSat; uniform float uContrast; uniform vec3 uShadowTint; uniform vec3 uHighTint; uniform float uAuto;
 float ign(vec2 p){ return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
 vec3 tap(vec2 uv){ return texture2D(tScene, uv).rgb; }
 void main(){
@@ -100,6 +100,15 @@ void main(){
     vec3 acc = col;
     acc += tap(uv - st); acc += tap(uv - st*2.); acc += tap(uv - st*3.); acc += tap(uv - st*4.);
     col = mix(col, acc / 5.0, clamp(uBlur*18.0*e2*4.0, 0., 1.));
+  }
+  if (uDefocus > 0.002) { // visión borrosa al abrir los ojos (solo en las cinemáticas): 12 muestras en espiral
+    float r = uDefocus * 0.022;
+    vec3 acc = col;
+    for (int i = 0; i < 12; i++) {
+      float a = float(i) * 2.39996, s = sqrt((float(i) + 0.5) / 12.0);
+      acc += tap(uv + vec2(cos(a) / uAspect, sin(a)) * s * r);
+    }
+    col = acc / 13.0;
   }
   col += texture2D(tBloom, uv).rgb * uBloomI + texture2D(tRays, uv).rgb * (uBloomI * 0.18);
   if (uRays > 0.001 && uSun.z > 0.001) {
@@ -134,13 +143,13 @@ void main(){
 
 export interface PostParams {
   bloomI: number; rays: number; sharp: number; ca: number; blur: number; vig: number; grain: number;
-  sat: number; contrast: number; auto: number; bias: number;
+  sat: number; contrast: number; auto: number; bias: number; defocus: number;
   shadowTint: THREE.Color; highTint: THREE.Color; sun: THREE.Vector3; time: number;
 }
 
 export class PostFX {
   readonly p: PostParams = {
-    bloomI: 0.5, rays: 0, sharp: 0.55, ca: 0, blur: 0, vig: 0.32, grain: 0.018, sat: 1.04, contrast: 0.12, auto: 1, bias: 1,
+    bloomI: 0.5, rays: 0, sharp: 0.55, ca: 0, blur: 0, vig: 0.32, grain: 0.018, sat: 1.04, contrast: 0.12, auto: 1, bias: 1, defocus: 0,
     shadowTint: new THREE.Color(0, 0.012, 0.03), highTint: new THREE.Color(0.03, 0.012, -0.015), sun: new THREE.Vector3(0.5, 0.5, 0), time: 0,
   };
   sceneRT: THREE.WebGLRenderTarget | null = null;
@@ -181,7 +190,7 @@ export class PostFX {
         uTexel: v2(), uAspect: { value: 1.78 }, uTime: { value: 0 },
         uBloomI: { value: 0 }, uRays: { value: 0 }, uSun: { value: p.sun },
         uSharp: { value: p.sharp }, uCA: { value: 0 }, uBlur: { value: 0 }, uVig: { value: p.vig }, uGrain: { value: p.grain },
-        uSat: { value: p.sat }, uContrast: { value: p.contrast }, uShadowTint: { value: p.shadowTint }, uHighTint: { value: p.highTint }, uAuto: { value: 1 },
+        uDefocus: { value: 0 }, uSat: { value: p.sat }, uContrast: { value: p.contrast }, uShadowTint: { value: p.shadowTint }, uHighTint: { value: p.highTint }, uAuto: { value: 1 },
       },
     });
     const mk = () => new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, depthBuffer: false, generateMipmaps: false });
@@ -268,7 +277,7 @@ export class PostFX {
     cu.uBloomI.value = bloomTex ? p.bloomI : 0;
     cu.uRays.value = raysTex ? p.rays : 0;
     cu.uSharp.value = p.sharp; cu.uCA.value = p.ca; cu.uBlur.value = p.blur; cu.uVig.value = p.vig; cu.uGrain.value = p.grain;
-    cu.uSat.value = p.sat; cu.uContrast.value = p.contrast; cu.uAuto.value = p.auto > 0 ? 1 : 0; cu.uTime.value = p.time;
+    cu.uDefocus.value = p.defocus; cu.uSat.value = p.sat; cu.uContrast.value = p.contrast; cu.uAuto.value = p.auto > 0 ? 1 : 0; cu.uTime.value = p.time;
     this.run(this.mComp, null);
   }
 
