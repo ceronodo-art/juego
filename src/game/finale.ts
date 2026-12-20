@@ -34,11 +34,17 @@ export class Finale {
     const M = (c: number | string, r = 0.9, m = 0) => { const x = new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: m }); this.mats.push(x); return x; };
     const wall = M(0xd7dacf, 0.95), floor = M(0x8f9a94, 0.55), ceil = M(0xe6e6e1, 0.95), base = M(0x6f7a75, 0.8), metal = M(0xaab1b5, 0.5, 0.35);
     const linen = M(0xf1f1ec, 0.92), blanket = M(0x9cc2c3, 0.95), dark = M(0x2a2e31, 0.6, 0.2), wood = M(0xb8a182, 0.8), curtain = M(0xc5cfd5, 0.98), pale = M(0xe9ebe6, 0.7);
+    const cyl = (r: number, h: number, x: number, y: number, z: number, m: THREE.Material, rz = 0, rx = 0, cast = true, seg = 14) => {
+      const g = new THREE.CylinderGeometry(r, r, h, seg); this.geos.push(g);
+      const o = new THREE.Mesh(g, m); o.position.set(x, y, z); o.rotation.set(rx, 0, rz); o.castShadow = cast && shadows; o.receiveShadow = shadows; o.matrixAutoUpdate = false; o.updateMatrix(); sc.add(o); return o;
+    };
     const box = (w: number, h: number, d: number, x: number, y: number, z: number, m: THREE.Material, cast = true) => {
       const g = new THREE.BoxGeometry(w, h, d); this.geos.push(g);
       const o = new THREE.Mesh(g, m); o.position.set(x, y, z); o.castShadow = cast && shadows; o.receiveShadow = shadows; o.matrixAutoUpdate = false; o.updateMatrix(); sc.add(o); return o;
     };
     const X0 = -2.2, X1 = 2.2, Z0 = -2.7, Z1 = 2.7, Y1 = 2.8;
+    // Regla de todo el cuarto: ninguna cara de una pieza queda en el mismo plano que la de otra (sin superficies pegadas compitiendo por verse).
+    // Las piezas solo se TOCAN (caras opuestas, una de ellas siempre oculta) o se atraviesan con medidas distintas.
     // suelo, techo y muros (el de la ventana, con hueco: 4 piezas, para que la luz entre solo por él)
     box(X1 - X0, 0.1, Z1 - Z0, 0, -0.05, 0, floor, false); box(X1 - X0, 0.1, Z1 - Z0, 0, Y1 + 0.05, 0, ceil);
     box(X1 - X0 + 0.6, Y1, 0.3, 0, Y1 / 2, Z0 - 0.15, wall); box(X1 - X0 + 0.6, Y1, 0.3, 0, Y1 / 2, Z1 + 0.15, wall);
@@ -46,15 +52,23 @@ export class Finale {
     const wz0 = -2.3, wz1 = -0.7, wy0 = 0.9, wy1 = 2.25;
     box(0.3, wy0, Z1 - Z0, X0 - 0.15, wy0 / 2, 0, wall); box(0.3, Y1 - wy1, Z1 - Z0, X0 - 0.15, (Y1 + wy1) / 2, 0, wall);
     box(0.3, wy1 - wy0, wz0 - Z0, X0 - 0.15, (wy0 + wy1) / 2, (Z0 + wz0) / 2, wall); box(0.3, wy1 - wy0, Z1 - wz1, X0 - 0.15, (wy0 + wy1) / 2, (wz1 + Z1) / 2, wall);
-    for (const [x, z, w, d] of [[0, Z0 + 0.03, X1 - X0, 0.06], [0, Z1 - 0.03, X1 - X0, 0.06], [X1 - 0.03, 0, 0.06, Z1 - Z0], [X0 + 0.03, 0, 0.06, Z1 - Z0]]) box(w, 0.12, d, x, 0.06, z, base, false);
-    // ventana: marco, travesaño central y alféizar; cortinas a los lados
-    const wc = (wz0 + wz1) / 2;
-    box(0.08, 0.05, wz1 - wz0, X0 + 0.02, wy1 - 0.025, wc, pale); box(0.08, 0.05, wz1 - wz0, X0 + 0.02, wy0 + 0.025, wc, pale);
-    box(0.08, wy1 - wy0, 0.05, X0 + 0.02, (wy0 + wy1) / 2, wz0 + 0.025, pale); box(0.08, wy1 - wy0, 0.05, X0 + 0.02, (wy0 + wy1) / 2, wz1 - 0.025, pale);
-    box(0.06, wy1 - wy0, 0.04, X0 + 0.02, (wy0 + wy1) / 2, wc, pale); box(0.06, 0.04, wz1 - wz0, X0 + 0.02, (wy0 + wy1) / 2 + 0.1, wc, pale);
-    box(0.28, 0.04, wz1 - wz0 + 0.2, X0 + 0.1, wy0 - 0.02, wc, pale);
-    box(0.1, 1.75, 0.4, X0 + 0.1, 1.55, wz0 - 0.05, curtain); box(0.1, 1.75, 0.34, X0 + 0.1, 1.55, wz1 + 0.04, curtain);
-    box(0.04, 0.04, 2.4, X0 + 0.1, 2.5, wc, metal, false);
+    // zócalo: tablas que solo se tocan por los cantos (nunca se solapan en las esquinas) y levantadas 5 mm del suelo
+    const bh = 0.115, by = 0.005 + bh / 2, bt = 0.06;
+    box(X1 - X0, bh, bt, 0, by, Z0 + bt / 2, base, false); box(X1 - X0, bh, bt, 0, by, Z1 - bt / 2, base, false);
+    box(bt, bh, Z1 - Z0 - 2 * bt, X1 - bt / 2, by, 0, base, false); box(bt, bh, Z1 - Z0 - 2 * bt, X0 + bt / 2, by, 0, base, false);
+    // ventana: marco hecho de piezas que se tocan sin solaparse (travesaños arriba y abajo, montantes laterales, parteluz y cruceta en dos mitades)
+    const wc = (wz0 + wz1) / 2, fx = X0 + 0.02, fw = 0.08, rail = 0.05, stile = 0.05;
+    box(fw, rail, wz1 - wz0, fx, wy1 - rail / 2, wc, pale); box(fw, rail, wz1 - wz0, fx, wy0 + rail / 2, wc, pale);
+    const iy0 = wy0 + rail, iy1 = wy1 - rail, ih = iy1 - iy0, iyc = (iy0 + iy1) / 2;
+    box(fw - 0.01, ih, stile, fx, iyc, wz0 + stile / 2, pale); box(fw - 0.01, ih, stile, fx, iyc, wz1 - stile / 2, pale);
+    const mw = 0.04, mx = 0.06; // parteluz central (más fino que el marco)
+    box(mx, ih, mw, fx, iyc, wc, pale);
+    const ty = iyc + 0.1, th = 0.04, za = wz0 + stile, zb = wc - mw / 2, zc = wc + mw / 2, zd = wz1 - stile; // cruceta: dos mitades, una a cada lado del parteluz
+    box(mx - 0.01, th, zb - za, fx, ty, (za + zb) / 2, pale); box(mx - 0.01, th, zd - zc, fx, ty, (zc + zd) / 2, pale);
+    box(0.28, 0.05, wz1 - wz0 + 0.2, X0 + 0.1, wy0 - 0.015, wc, pale); // alféizar: sobresale 1 cm del muro
+    // cortinas: colgadas a 1 cm del muro; barra encima
+    box(0.1, 1.75, 0.4, X0 + 0.1 + 0.01, 1.55, wz0 - 0.05, curtain); box(0.1, 1.75, 0.34, X0 + 0.1 + 0.01, 1.55, wz1 + 0.04, curtain);
+    box(0.04, 0.04, 2.4, X0 + 0.11, 2.5, wc, metal, false);
 
     // atardecer (textura) + disco solar HDR
     const sk = document.createElement("canvas"); sk.width = 1024; sk.height = 512;
@@ -82,12 +96,12 @@ export class Finale {
     const dm = new THREE.MeshBasicMaterial({ color: new THREE.Color(7, 3.6, 1.4), toneMapped: false }); this.mats.push(dm);
     const disc = new THREE.Mesh(dg, dm); disc.rotation.y = Math.PI / 2; disc.position.set(-31.5, 3.6, -3.2); sc.add(disc);
 
-    // cama (cabecero contra -z), almohada y manta
+    // cama (cabecero contra -z), almohada y manta. Cada pieza con medidas propias: ninguna cara coincide con la de la vecina.
     const BZ = -1.05;
-    box(1.0, 0.1, 2.15, 0, 0.42, BZ, metal); box(0.92, 0.2, 2.05, 0, 0.57, BZ, linen); box(0.92, 0.04, 2.05, 0, 0.69, BZ, linen);
-    box(1.0, 0.95, 0.07, 0, 0.9, -2.17, pale); box(1.0, 0.5, 0.07, 0, 0.55, 0.0, pale);
-    for (const [lx, lz] of [[-0.45, -2.05], [0.45, -2.05], [-0.45, 0], [0.45, 0]]) box(0.05, 0.38, 0.05, lx, 0.19, lz, metal);
-    for (const sx2 of [-0.51, 0.51]) { box(0.03, 0.03, 1.2, sx2, 0.93, -1.3, metal); box(0.03, 0.3, 0.03, sx2, 0.8, -1.8, metal); box(0.03, 0.3, 0.03, sx2, 0.8, -0.7, metal); }
+    box(1.0, 0.1, 2.15, 0, 0.42, BZ, metal); box(0.92, 0.2, 2.05, 0, 0.57, BZ, linen); box(0.94, 0.04, 2.07, 0, 0.69, BZ, linen);
+    box(1.04, 0.95, 0.07, 0, 0.9, -2.17, pale); box(1.02, 0.5, 0.07, 0, 0.55, 0.0, pale);
+    for (const [lx, lz] of [[-0.45, -2.05], [0.45, -2.05], [-0.45, -0.005], [0.45, -0.005]]) box(0.05, 0.38, 0.05, lx, 0.19, lz, metal);
+    for (const sx2 of [-0.51, 0.51]) { box(0.03, 0.03, 1.2, sx2, 0.93, -1.3, metal); box(0.034, 0.3, 0.034, sx2, 0.8, -1.8, metal); box(0.034, 0.3, 0.034, sx2, 0.8, -0.7, metal); }
     box(0.56, 0.13, 0.4, 0, 0.78, -1.82, linen); box(0.94, 0.09, 1.15, 0, 0.77, -0.52, blanket); box(0.95, 0.12, 0.3, 0, 0.78, -1.08, linen);
     // máquina: monitor sobre carro con ruedas, cable a la cama y LED
     box(0.55, 0.05, 0.55, MACH.x, 0.09, MACH.z, dark); box(0.05, 0.95, 0.05, MACH.x + 0.1, 0.55, MACH.z, metal);
@@ -96,23 +110,39 @@ export class Finale {
     this.ecg.width = 256; this.ecg.height = 128;
     this.ecgG = this.ecg.getContext("2d")!;
     this.ecgTex = new THREE.CanvasTexture(this.ecg); this.ecgTex.colorSpace = THREE.SRGBColorSpace;
-    this.screenMat = new THREE.MeshBasicMaterial({ map: this.ecgTex, color: new THREE.Color(1.5, 1.5, 1.5), toneMapped: false });
+    // pantalla y LED: «calcomanías» sobre la cara del monitor; se acercan a la cámara unas unidades de profundidad (polygonOffset) además de los 3 mm de separación
+    this.screenMat = new THREE.MeshBasicMaterial({ map: this.ecgTex, color: new THREE.Color(1.5, 1.5, 1.5), toneMapped: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
     const scg = new THREE.PlaneGeometry(0.46, 0.3); this.geos.push(scg);
-    const screen = new THREE.Mesh(scg, this.screenMat); screen.rotation.y = -Math.PI / 2; screen.position.set(MACH.x - 0.122, MACH.y + 0.01, MACH.z); sc.add(screen);
+    const screen = new THREE.Mesh(scg, this.screenMat); screen.rotation.y = -Math.PI / 2; screen.position.set(MACH.x - 0.123, MACH.y + 0.01, MACH.z); sc.add(screen);
     this.led = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.2, 3, 0.8), toneMapped: false });
-    const lg = new THREE.BoxGeometry(0.02, 0.02, 0.05); this.geos.push(lg);
+    const lg = new THREE.BoxGeometry(0.024, 0.02, 0.05); this.geos.push(lg);
     const led = new THREE.Mesh(lg, this.led); led.position.set(MACH.x - 0.122, MACH.y - 0.2, MACH.z + 0.2); sc.add(led);
     const cableCurve = new THREE.CatmullRomCurve3([new THREE.Vector3(MACH.x - 0.12, 0.85, MACH.z + 0.05), new THREE.Vector3(1.0, 0.55, -1.7), new THREE.Vector3(0.65, 0.62, -1.55), new THREE.Vector3(0.3, 0.8, -1.4)]);
     const tg = new THREE.TubeGeometry(cableCurve, 20, 0.009, 5, false); this.geos.push(tg);
     const cable = new THREE.Mesh(tg, dark); sc.add(cable);
-    // suero, silla, armario y puerta
-    box(0.05, 2.0, 0.05, 1.05, 1.0, -0.45, metal); box(0.5, 0.04, 0.05, 1.05, 2.0, -0.45, metal); box(0.4, 0.04, 0.4, 1.05, 0.03, -0.45, dark, false);
-    const bag = new THREE.MeshStandardMaterial({ color: 0xdfeaea, roughness: 0.3, transparent: true, opacity: 0.7 }); this.mats.push(bag);
-    box(0.13, 0.24, 0.05, 1.05, 1.8, -0.45, bag);
-    box(0.5, 0.05, 0.48, -1.6, 0.46, 1.1, dark); box(0.5, 0.5, 0.05, -1.6, 0.72, 1.33, dark);
+
+    // soporte del suero: todo de piezas redondas (cilindros) y una bolsa que cuelga APARTE del poste, sin caras compartidas ni transparencias solapadas
+    const SX = 1.05, SZ = -0.45;
+    cyl(0.2, 0.04, SX, 0.02, SZ, dark, 0, 0, false, 24);             // base
+    cyl(0.032, 0.14, SX, 0.11, SZ, metal);                             // collar
+    cyl(0.0155, 2.01, SX, 1.025, SZ, metal, 0, 0, true, 12);           // poste (de 0,02 a 2,03)
+    cyl(0.011, 0.56, SX + 0.12, 2.0, SZ, metal, Math.PI / 2, 0, true, 10); // brazo superior (de x-0,16 a x+0,40): cruza el poste sin compartir ninguna cara plana
+    for (const hx of [SX + 0.34, SX + 0.2]) cyl(0.0042, 0.1, hx, 1.95, SZ, metal, 0, 0, false, 6); // ganchos
+    const bagG = new THREE.BoxGeometry(0.13, 0.24, 0.045); this.geos.push(bagG);
+    const fluidG = new THREE.BoxGeometry(0.11, 0.13, 0.028); this.geos.push(fluidG);
+    const fluid = new THREE.MeshStandardMaterial({ color: 0xbfe6e0, roughness: 0.25 }); this.mats.push(fluid);
+    const bag = new THREE.MeshStandardMaterial({ color: 0xdfeaea, roughness: 0.3, transparent: true, opacity: 0.55, depthWrite: false }); this.mats.push(bag);
+    const bagM = new THREE.Mesh(bagG, bag); bagM.position.set(SX + 0.27, 1.76, SZ); bagM.renderOrder = 2; sc.add(bagM);   // transparente: una sola malla, dibujada al final
+    const fluidM = new THREE.Mesh(fluidG, fluid); fluidM.position.set(SX + 0.27, 1.71, SZ); sc.add(fluidM);                  // líquido (opaco, dentro de la bolsa)
+    cyl(0.011, 0.07, SX + 0.27, 1.615, SZ, pale, 0, 0, false, 8);                                                              // cámara de goteo
+    const ivCurve = new THREE.CatmullRomCurve3([new THREE.Vector3(SX + 0.27, 1.58, SZ), new THREE.Vector3(SX + 0.2, 1.25, SZ - 0.05), new THREE.Vector3(0.78, 1.04, -0.75), new THREE.Vector3(0.5, 1.0, -0.9), new THREE.Vector3(0.3, 0.88, -1.0)]);
+    const ivG = new THREE.TubeGeometry(ivCurve, 28, 0.0042, 5, false); this.geos.push(ivG);
+    sc.add(new THREE.Mesh(ivG, pale));
+    // silla, armario y puerta
+    box(0.5, 0.05, 0.48, -1.6, 0.46, 1.1, dark); box(0.46, 0.5, 0.05, -1.6, 0.72, 1.33, dark);
     for (const [cx, cz] of [[-1.82, 0.9], [-1.38, 0.9], [-1.82, 1.3], [-1.38, 1.3]]) box(0.04, 0.44, 0.04, cx, 0.22, cz, metal, false);
-    box(0.5, 0.78, 0.46, 1.92, 0.39, 1.3, pale); box(0.95, 2.05, 0.06, 0.9, 1.025, Z1 - 0.03, wood); box(0.04, 0.04, 0.2, 0.55, 1.0, Z1 - 0.08, metal, false);
-    box(1.2, 0.04, 0.4, 0, Y1 - 0.02, -0.4, pale, false);
+    box(0.5, 0.78, 0.46, 1.92, 0.39, 1.3, pale); box(0.95, 2.04, 0.07, 0.9, 1.03, Z1 - 0.045, wood); box(0.04, 0.04, 0.2, 0.55, 1.0, Z1 - 0.08, metal, false);
+    box(1.2, 0.05, 0.4, 0, Y1 - 0.02, -0.4, pale, false);
 
     // luces: sol rasante por la ventana (con sombras si el nivel las usa), relleno cálido/frío y el brillo verde del monitor
     const sun = this.sun = new THREE.DirectionalLight(0xff9a55, 4.2);

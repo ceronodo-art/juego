@@ -73,7 +73,7 @@ export class Player {
   private mEntry = 0;
   private mDir = new THREE.Vector2();
   // wallrun
-  private wallN = new THREE.Vector2();
+  readonly wallN = new THREE.Vector2(); // normal (x, z) de la pared que se toca (la bufanda no la atraviesa)
   private tmpN = new THREE.Vector2();
   private wallDir = new THREE.Vector2(); // sentido de la carrera a lo largo de la pared (conserva el impulso de entrada)
   private wallT = 0;

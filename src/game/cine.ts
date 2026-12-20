@@ -26,3 +26,21 @@ function tan(p: number[][], k: number): number {
 }
 /** Suavizado 0…1 (para fundidos). */
 export const sm01 = (x: number) => { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); };
+
+/**
+ * Muelle amortiguado (segundo orden, integración semi-implícita en subpasos de ≤ 1/120 s: estable a cualquier frame rate).
+ * Sigue un objetivo (curva de tiempo) con INERCIA: posición Y velocidad continuas, sin tirones aunque el objetivo cambie de golpe.
+ * `zeta` = 1 → crítico (llega sin rebotar); algo menos (~0.85) → la cabeza «se asienta» con un rebote casi imperceptible. Sin asignaciones.
+ */
+export class Spring {
+  x = 0; v = 0;
+  constructor(public omega: number, public zeta = 1) {}
+  reset(x: number) { this.x = x; this.v = 0; return this; }
+  step(target: number, dt: number): number {
+    const n = Math.max(1, Math.ceil(dt * 120)), h = dt / n, w = this.omega, k = w * w, c = 2 * this.zeta * w;
+    for (let i = 0; i < n; i++) { this.v += (k * (target - this.x) - c * this.v) * h; this.x += this.v * h; }
+    return this.x;
+  }
+}
+/** Deriva orgánica lenta (suma de senos inconmensurables) en −1…1 aprox.: la cabeza nunca está del todo quieta. */
+export const drift = (t: number, s: number) => (Math.sin(t * 0.61 + s) * 0.5 + Math.sin(t * 0.97 + s * 2.3) * 0.3 + Math.sin(t * 0.23 + s * 4.1) * 0.2);

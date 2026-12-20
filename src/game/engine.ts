@@ -15,10 +15,10 @@ import { TRAFFIC_UNIFORMS } from "./cityfx";
 import { clamp } from "./rng";
 import { COLLAPSE } from "./atmosphere";
 import { StoryFX } from "./storyfx";
-import { introFrame, INTRO_DUR } from "./intro";
+import { IntroDirector, INTRO_DUR } from "./intro";
 import { Finale, EYE, YAW_FRONT, YAW_MACHINE, YAW_WINDOW, PITCH_MACHINE, PITCH_WINDOW } from "./finale";
 import { MEMORIES } from "./story";
-import { curve, sm01 } from "./cine";
+import { curve, sm01, Spring, drift } from "./cine";
 
 export type Quality = QualityId;
 
@@ -793,11 +793,11 @@ export class Engine {
       this.prevMode = p.mode;
     }
 
-    if (cine) this.stepIntro();
+    if (cine) this.stepIntro(dt);
     else {
       if (sp === "memory") this.stepMemory(dt);
       else if (sp === "collapse") this.stepCollapse(dt);
-      this.body.update(dt, p, this.yaw, this.pitch, this.fp || this.handoff > 0.5, this.time);
+      this.body.update(dt, p, this.yaw, this.pitch, this.fp || this.handoff > 0.33, this.time);
       this.updateCamera(dt, inp);
     }
     this.camera.updateMatrixWorld();
@@ -1070,10 +1070,11 @@ export class Engine {
 
   // ------------------------------------------------------------------ historia: introducción, recuerdos, derrumbe y final
   /** Cinemática inicial: se tumba en mitad de la calle, abre los ojos, mira a su alrededor, se incorpora y queda de pie. Todo es la misma malla del jugador en 1ª persona. */
-  private stepIntro() {
+  private introDir = new IntroDirector();
+  private stepIntro(dt: number) {
     const t = this.storyT, p = this.player;
     if (this.baseYaw === 0) this.baseYaw = this.world.spawnYaw;
-    const f = introFrame(t);
+    const f = this.introDir.frame(t, dt);
     this.introRise = f.rise;
     p.pos.copy(this.world.spawn); p.vel.set(0, 0, 0);
     this.body.cine(p.pos, this.baseYaw, f.pose);
@@ -1083,14 +1084,16 @@ export class Engine {
     this.body.headWorld(this.tmpV);
     cam.position.set(this.tmpV.x - Math.sin(this.yaw) * 0.09, this.tmpV.y + 0.03, this.tmpV.z - Math.cos(this.yaw) * 0.09);
     cam.rotation.set(f.pitch, this.yaw, f.roll, "YXZ");
-    if (Math.abs(cam.fov - f.fov) > 0.01) { cam.fov = f.fov; this.fov = f.fov; cam.updateProjectionMatrix(); this.updatePtScale(); }
+    if (Math.abs(cam.fov - f.fov) > 0.0005) { cam.fov = f.fov; this.fov = f.fov; cam.updateProjectionMatrix(); this.updatePtScale(); }
     this.fx.setLids(f.eyes);
     this.post.p.defocus = f.defocus;
+    this.post.p.vig = f.vig; // visión de túnel al despertar: se abre sola
+    this.hush = f.hush;      // el sonido de la calle llega amortiguado y se despeja
     if (t >= INTRO_DUR) this.endIntro();
   }
   private endIntro() {
     this.fx.setLids(null);
-    this.post.p.defocus = 0;
+    this.post.p.defocus = 0; this.post.p.vig = 0.32; this.hush = 0;
     this.player.respawn(this.world.spawn, this.yaw);
     this.pitch = clamp(this.pitch, -0.3, 0.5);
     // el juego se libera sin ningún corte: la cámara parte exactamente del ojo y se aleja con una curva suave hasta su sitio de siempre
@@ -1209,9 +1212,18 @@ export class Engine {
     const eyes = kf(t, [[5, 0], [6.8, 0.45], [7.5, 0.45], [7.9, 0.1], [8.4, 0.1], [11, 1]]);
     this.fx.setLids(eyes);
     this.post.p.defocus = kf(t, [[5, 1], [8, 0.9], [11, 0.5], [15, 0]]);
-    const yaw = kf(t, [[0, YAW_FRONT], [14, YAW_FRONT], [19, YAW_MACHINE], [26, YAW_MACHINE], [33, YAW_WINDOW]]) + Math.sin(t * 0.35) * 0.012;
-    const pitch = kf(t, [[0, 0.8], [8, 0.8], [13.5, 0.06], [14, 0.06], [19, PITCH_MACHINE], [26, PITCH_MACHINE], [33, PITCH_WINDOW]]) + Math.sin(t * 1.2) * 0.006;
-    const roll = kf(t, [[14, 0], [19, -0.05], [26, -0.04], [33, 0]]);
+    // Mirada de persona: el guion (curvas con pausas largas) pasa por muelles con inercia —la cabeza arranca y llega sin tirones— y sobre
+    // ella hay deriva orgánica lenta y respiración. Giro a la máquina (izquierda) y luego, pasando por el frente, a la ventana (derecha).
+    const YM = (YAW_MACHINE + YAW_WINDOW) / 2;
+    const gy = kf(t, [[0, YAW_FRONT], [14.5, YAW_FRONT], [20, YAW_MACHINE], [27, YAW_MACHINE], [31.5, YM], [36, YAW_WINDOW], [60, YAW_WINDOW]]);
+    const gp = kf(t, [[0, 0.8], [8, 0.8], [13.8, 0.06], [14.5, 0.06], [20, PITCH_MACHINE], [27, PITCH_MACHINE], [36, PITCH_WINDOW], [60, PITCH_WINDOW]]);
+    const gr = kf(t, [[14.5, 0], [20, -0.05], [27, -0.04], [36, 0], [60, 0]]);
+    const S = this.finS;
+    if (!S.init) { S.init = true; S.yaw.reset(gy); S.pitch.reset(gp); S.roll.reset(0); }
+    const calm = 1 - Math.min(1, Math.abs(S.yaw.v) * 2.5 + Math.abs(S.pitch.v) * 2.5), dr = 0.006 + 0.01 * calm;
+    const yaw = S.yaw.step(gy, dt) + drift(t, 2.1) * dr * 1.5;
+    const pitch = S.pitch.step(gp, dt) + drift(t, 5.3) * dr + Math.sin(t * 1.5) * 0.0035; // respira: el cabeceo sube y baja apenas
+    const roll = S.roll.step(gr, dt) + drift(t, 8.2) * 0.006;
     this.yaw = yaw; this.pitch = pitch;
     const cam = this.camera;
     // la cabeza gira alrededor del cuello, no del ojo: el ojo describe un arco corto (paralaje natural al mirar a un lado y a otro) y respira
@@ -1221,9 +1233,9 @@ export class Engine {
       this.finPivot = EYE.clone().sub(new THREE.Vector3(0, 0.07, -0.11).applyQuaternion(q0));
     }
     cam.position.copy(this.finPivot).add(this.tmpV.set(0, 0.07, -0.11).applyQuaternion(cam.quaternion));
-    cam.position.y += Math.sin(t * 1.2) * 0.004;
-    const fov = kf(t, [[33, 62], [52, 57]]);
-    if (Math.abs(cam.fov - fov) > 0.02) { cam.fov = fov; cam.updateProjectionMatrix(); this.updatePtScale(); }
+    cam.position.y += Math.sin(t * 1.5) * 0.003;
+    const fov = kf(t, [[0, 62], [33, 62], [52, 57]]);
+    if (Math.abs(cam.fov - fov) > 0.0005) { cam.fov = fov; cam.updateProjectionMatrix(); this.updatePtScale(); }
     cam.updateMatrixWorld();
     // final: se funde a negro mientras la música sigue
     this.fx.setBlack(sm01((t - 50) / 6));
@@ -1237,6 +1249,7 @@ export class Engine {
   }
   private endShown = false;
   private finPivot: THREE.Vector3 | null = null;
+  private finS = { init: false, yaw: new Spring(4.4, 0.9), pitch: new Spring(4.4, 0.9), roll: new Spring(3.5, 1) };
 
   /** Mide la apertura del espacio (calle ancha vs cañón de torres) con 8 consultas AABB baratas a ~6 Hz. */
   private probeSpace() {

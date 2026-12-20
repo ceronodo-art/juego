@@ -34,10 +34,16 @@ export class Body {
   private tgt: Pose;
   private yaw = 0;
   private breath = 0;
-  private scarfPts: THREE.Vector3[] = [];
-  private scarfMesh: THREE.Mesh[] = [];
+  private collar!: THREE.Mesh;
+  private knot!: THREE.Mesh;
+  private tails: Tail[] = [];
   private tmp = new THREE.Vector3();
   private lastPos = new THREE.Vector3();
+  private scarfInit = true;
+  private invT = new THREE.Matrix4();
+  private spC = new Float32Array(24 * 3); // centros de las esferas de colisión del cuerpo (mundo)
+  private spR = new Float32Array(24);
+  private spN = 0;
 
   constructor() {
     const jacket = new THREE.MeshStandardMaterial({ color: 0x2c3238, roughness: 0.75 });
@@ -100,15 +106,15 @@ export class Body {
     leg(this.hpL, this.knL, this.anL, 1);
     leg(this.hpR, this.knR, this.anR, -1);
 
-    // bufanda con física
-    const sg = new THREE.BoxGeometry(0.12, 0.02, 1);
-    for (let i = 0; i < 6; i++) {
-      this.scarfPts.push(new THREE.Vector3());
-      const m = new THREE.Mesh(sg, accent);
-      m.castShadow = true;
-      this.scarfMesh.push(m);
-      this.scarf.add(m);
-    }
+    // bufanda: cuello (aro de tela pegado al torso, sin física) + nudo + dos colas de tela que cuelgan por ATRÁS y se mueven con física (ver updateScarf)
+    const scarfMat = accent.clone(); scarfMat.side = THREE.DoubleSide;
+    this.collar = new THREE.Mesh(new THREE.TorusGeometry(0.105, 0.036, 8, 22), scarfMat);
+    this.collar.rotation.x = Math.PI / 2 - 0.12; this.collar.scale.set(1.12, 1, 0.8); this.collar.position.set(0, 0.545, -0.005);
+    this.torso.add(this.collar);
+    this.knot = new THREE.Mesh(new THREE.SphereGeometry(0.05, 10, 8), scarfMat);
+    this.knot.position.set(-0.098, 0.535, -0.062); this.torso.add(this.knot);
+    this.tails.push(makeTail(8, 0.112, 0.125, 0.092, -0.088, 0.53, -0.07, 0, scarfMat), makeTail(7, 0.1, 0.105, 0.085, -0.112, 0.525, -0.045, 2.1, scarfMat));
+    for (const t of this.tails) this.scarf.add(t.mesh);
     this.cur = this.idlePose();
     this.tgt = this.idlePose();
   }
@@ -157,7 +163,8 @@ export class Body {
     this.applyJoints();
     this.head.rotation.set(0, 0, 0);
     this.head.visible = false;
-    this.scarf.visible = false;
+    this.scarf.visible = false; this.collar.visible = false; this.knot.visible = false;
+    this.scarfInit = true; // al soltarse la cinemática la bufanda nace colgando de su sitio (sin saltos desde donde se quedó)
   }
   /** Posición del ojo (cabeza) en mundo, para la cámara en primera persona. */
   headWorld(out: THREE.Vector3) {
@@ -298,33 +305,184 @@ export class Body {
     this.updateScarf(dt, p, fp, time);
   }
 
+  /**
+   * Bufanda con física de tela barata: dos colas (cadenas de Verlet de 7–8 puntos, ~15 puntos en total) que cuelgan por la espalda desde el nudo.
+   * Fuerzas: gravedad, viento suave con ráfagas, ARRASTRE del aire relativo a la tela (al correr se tienden hacia atrás, al caer suben, al
+   * saltar se arrastran por la inercia) y aleteo lateral que crece con la velocidad. Restricciones: longitud de cada tramo + una rigidez de
+   * doblez mínima (no hay pliegues imposibles ni «tabla»). Colisiones: ~18 esferas que siguen la cabeza, el torso, los brazos y las piernas
+   * (con su pose real), la mochila (caja), el suelo bajo los pies y la pared en trepa/carrera por pared. Sin asignaciones por frame.
+   */
   private updateScarf(dt: number, p: Player, fp: boolean, time: number) {
-    this.scarf.visible = !fp;
-    if (fp) return;
+    const vis = !fp;
+    this.scarf.visible = vis; this.collar.visible = vis; this.knot.visible = vis;
+    dt = clamp(dt, 0.001, 1 / 30);
     this.torso.updateWorldMatrix(true, false);
-    const neck = this.tmp.set(0, 0.55, -0.05).applyMatrix4(this.torso.matrixWorld);
-    const pts = this.scarfPts;
-    if (this.lastPos.lengthSq() === 0) { for (const q of pts) q.copy(neck); }
+    const tm = this.torso.matrixWorld;
+    this.hpL.updateWorldMatrix(false, false); this.hpR.updateWorldMatrix(false, false);
+    this.knL.updateWorldMatrix(false, false); this.knR.updateWorldMatrix(false, false);
+    this.shL.updateWorldMatrix(false, false); this.shR.updateWorldMatrix(false, false);
+    this.elL.updateWorldMatrix(false, false); this.elR.updateWorldMatrix(false, false);
+    this.head.updateWorldMatrix(false, false);
+    // esferas de colisión (mundo)
+    this.spN = 0;
+    this.sph(tm, 0, 0.16, 0, 0.18); this.sph(tm, 0, 0.36, 0, 0.18); this.sph(tm, 0, 0.5, -0.01, 0.16);
+    this.sph(tm, 0.2, 0.47, 0, 0.1); this.sph(tm, -0.2, 0.47, 0, 0.1);
+    this.sph(this.head.matrixWorld, 0, 0.08, 0, 0.15);
+    this.sph(this.shL.matrixWorld, 0, -0.16, 0, 0.08); this.sph(this.shR.matrixWorld, 0, -0.16, 0, 0.08);
+    this.sph(this.elL.matrixWorld, 0, -0.14, 0, 0.07); this.sph(this.elR.matrixWorld, 0, -0.14, 0, 0.07);
+    this.sph(this.hips.matrixWorld, 0, 0.0, 0, 0.16);
+    this.sph(this.hpL.matrixWorld, 0, -0.14, 0, 0.11); this.sph(this.hpL.matrixWorld, 0, -0.33, 0, 0.1);
+    this.sph(this.knL.matrixWorld, 0, -0.12, 0, 0.085); this.sph(this.knL.matrixWorld, 0, -0.3, 0, 0.075);
+    this.sph(this.hpR.matrixWorld, 0, -0.14, 0, 0.11); this.sph(this.hpR.matrixWorld, 0, -0.33, 0, 0.1);
+    this.sph(this.knR.matrixWorld, 0, -0.12, 0, 0.085); this.sph(this.knR.matrixWorld, 0, -0.3, 0, 0.075);
+    this.invT.copy(tm).invert();
+    const inv = this.invT.elements, te = tm.elements;
+    // direcciones del cuerpo (mundo): derecha y arriba del torso
+    const rx = te[0], ry = te[1], rz = te[2];
+
+    const tooFar = this.lastPos.distanceToSquared(p.pos) > 9;
     this.lastPos.copy(p.pos);
-    pts[0].copy(neck);
-    const seg = 0.17;
-    const k = 1 - Math.exp(-14 * dt);
-    for (let i = 1; i < pts.length; i++) {
-      const prev = pts[i - 1], q = pts[i];
-      const tx = prev.x - p.vel.x * 0.05 + Math.sin(time * 6 + i) * 0.015 * (1 + p.speed * 0.2);
-      const ty = prev.y - 0.07 + Math.min(p.vel.y, 6) * -0.01 + Math.sin(time * 5 + i * 0.7) * 0.01 * p.speed * 0.2;
-      const tz = prev.z - p.vel.z * 0.05;
-      q.x += (tx - q.x) * k; q.y += (ty - q.y) * k; q.z += (tz - q.z) * k;
-      const dx = q.x - prev.x, dyy = q.y - prev.y, dz = q.z - prev.z;
-      const d = Math.hypot(dx, dyy, dz) || 1;
-      q.set(prev.x + (dx / d) * seg, prev.y + (dyy / d) * seg, prev.z + (dz / d) * seg);
+    if (this.scarfInit || tooFar) {
+      this.scarfInit = false;
+      for (const t of this.tails) {
+        this.tmp.set(t.ax, t.ay, t.az).applyMatrix4(tm);
+        for (let i = 0; i < t.n; i++) { // cuelgan en vertical desde el nudo
+          t.x[i] = t.px[i] = this.tmp.x; t.y[i] = t.py[i] = this.tmp.y - i * t.seg * 0.9; t.z[i] = t.pz[i] = this.tmp.z - i * 0.004;
+        }
+      }
     }
-    for (let i = 0; i < this.scarfMesh.length - 1; i++) {
-      const a = pts[i], b = pts[i + 1], m = this.scarfMesh[i];
-      m.position.set((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2);
-      m.lookAt(b);
-      m.scale.set(1 - i * 0.07, 1, a.distanceTo(b) + 0.01);
+    const sub = dt > 1 / 45 ? 2 : 1, h = dt / sub, spd = p.speed, sp1 = clamp(spd / 9.6, 0, 1);
+    const floorY = p.pos.y + 0.035;
+    const wallOn = p.mode === "wallrun" || p.mode === "mantle";
+    const wnx = p.wallN.x, wnz = p.wallN.y;
+    for (let s = 0; s < sub; s++) {
+      const tt = time + s * h;
+      // viento: base lenta + ráfagas (m/s)
+      const gust = 0.55 + 0.45 * Math.sin(tt * 0.7 + 1.3) * Math.sin(tt * 0.31);
+      const wx = (1.1 * Math.sin(tt * 0.19) + 0.5 * Math.sin(tt * 0.53 + 1.7)) * gust;
+      const wz = (0.9 * Math.sin(tt * 0.13 + 0.8) + 0.45 * Math.sin(tt * 0.41)) * gust;
+      for (const t of this.tails) {
+        // ancla en el nudo (cinemático: sigue al torso)
+        this.tmp.set(t.ax, t.ay, t.az).applyMatrix4(tm);
+        t.x[0] = this.tmp.x; t.y[0] = this.tmp.y; t.z[0] = this.tmp.z;
+        for (let i = 1; i < t.n; i++) {
+          const f = i / (t.n - 1);
+          const vx = (t.x[i] - t.px[i]) / h, vy = (t.y[i] - t.py[i]) / h, vz = (t.z[i] - t.pz[i]) / h;
+          const c = 2.3 + 1.3 * f; // arrastre del aire (la punta es más ligera)
+          const wk = 0.55 + 0.9 * f;
+          const fl = Math.sin(tt * (6.5 + i * 0.9) + t.ph + i * 1.7) * (0.5 + 4.2 * sp1) * f; // aleteo lateral
+          const ax = c * (wx * wk - vx) + rx * fl;
+          const ay = -9.0 + c * (0.0 - vy) + 5.5 * sp1 * f + ry * fl;
+          const az = c * (wz * wk - vz) + rz * fl;
+          const nx = t.x[i] + (t.x[i] - t.px[i]) * 0.992 + ax * h * h;
+          const ny = t.y[i] + (t.y[i] - t.py[i]) * 0.992 + ay * h * h;
+          const nz = t.z[i] + (t.z[i] - t.pz[i]) * 0.992 + az * h * h;
+          t.px[i] = t.x[i]; t.py[i] = t.y[i]; t.pz[i] = t.z[i];
+          t.x[i] = nx; t.y[i] = ny; t.z[i] = nz;
+        }
+        for (let it = 0; it < 4; it++) {
+          for (let i = 1; i < t.n; i++) { // longitud de tramo
+            let dx = t.x[i] - t.x[i - 1], dy = t.y[i] - t.y[i - 1], dz = t.z[i] - t.z[i - 1];
+            const d = Math.hypot(dx, dy, dz) || 1e-6, k = (d - t.seg) / d, w = i === 1 ? 1 : 0.5;
+            dx *= k; dy *= k; dz *= k;
+            t.x[i] -= dx * w; t.y[i] -= dy * w; t.z[i] -= dz * w;
+            if (i > 1) { t.x[i - 1] += dx * 0.5; t.y[i - 1] += dy * 0.5; t.z[i - 1] += dz * 0.5; }
+          }
+          for (let i = 2; i < t.n; i++) { // rigidez de doblez mínima (suave): evita pliegues bruscos
+            let dx = t.x[i] - t.x[i - 2], dy = t.y[i] - t.y[i - 2], dz = t.z[i] - t.z[i - 2];
+            const d = Math.hypot(dx, dy, dz) || 1e-6, min = t.seg * 1.9;
+            if (d < min) {
+              const k = (min - d) / d * 0.5, w = i === 2 ? 1 : 0.5;
+              dx *= k; dy *= k; dz *= k;
+              t.x[i] += dx * w; t.y[i] += dy * w; t.z[i] += dz * w;
+              if (i > 2) { t.x[i - 2] -= dx * 0.5; t.y[i - 2] -= dy * 0.5; t.z[i - 2] -= dz * 0.5; }
+            }
+          }
+          for (let i = 1; i < t.n; i++) this.collide(t, i, inv, floorY, wallOn, wnx, wnz, p);
+        }
+      }
     }
-    this.scarfMesh[this.scarfMesh.length - 1].visible = false;
+    for (const t of this.tails) this.skin(t, rx, ry, rz, time, sp1);
   }
+
+  /** Añade una esfera de colisión (centro local → mundo). */
+  private sph(m: THREE.Matrix4, x: number, y: number, z: number, r: number) {
+    const e = m.elements, n = this.spN++;
+    this.spC[n * 3] = e[0] * x + e[4] * y + e[8] * z + e[12]; this.spC[n * 3 + 1] = e[1] * x + e[5] * y + e[9] * z + e[13]; this.spC[n * 3 + 2] = e[2] * x + e[6] * y + e[10] * z + e[14];
+    this.spR[n] = r;
+  }
+
+  /** Empuja el punto i fuera del cuerpo (esferas + mochila), del suelo y de la pared. */
+  private collide(t: Tail, i: number, inv: Float32Array | number[], floorY: number, wallOn: boolean, wnx: number, wnz: number, p: Player) {
+    let x = t.x[i], y = t.y[i], z = t.z[i];
+    const M = 0.03; // medio ancho de la tela + holgura
+    for (let k = 0; k < this.spN; k++) {
+      const dx = x - this.spC[k * 3], dy = y - this.spC[k * 3 + 1], dz = z - this.spC[k * 3 + 2], r = this.spR[k] + M;
+      const d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 < r * r) {
+        const d = Math.sqrt(d2) || 1e-5, f = r / d;
+        x = this.spC[k * 3] + dx * f; y = this.spC[k * 3 + 1] + dy * f; z = this.spC[k * 3 + 2] + dz * f;
+      }
+    }
+    // mochila: caja en el espacio del torso
+    const e = inv as Float32Array;
+    let lx = e[0] * x + e[4] * y + e[8] * z + e[12], ly = e[1] * x + e[5] * y + e[9] * z + e[13], lz = e[2] * x + e[6] * y + e[10] * z + e[14];
+    const x0 = -0.14 - M, x1 = 0.14 + M, y0 = 0.08 - M, y1 = 0.5 + M, z0 = -0.245 - M, z1 = -0.095 + M;
+    if (lx > x0 && lx < x1 && ly > y0 && ly < y1 && lz > z0 && lz < z1) {
+      const dl = lx - x0, dr = x1 - lx, dt2 = y1 - ly, db = ly - y0, dbk = lz - z0;
+      const m = Math.min(dl, dr, dt2, db, dbk);
+      if (m === dbk) lz = z0; else if (m === dl) lx = x0; else if (m === dr) lx = x1; else if (m === dt2) ly = y1; else ly = y0;
+      const te = this.torso.matrixWorld.elements;
+      x = te[0] * lx + te[4] * ly + te[8] * lz + te[12]; y = te[1] * lx + te[5] * ly + te[9] * lz + te[13]; z = te[2] * lx + te[6] * ly + te[10] * lz + te[14];
+    }
+    if (y < floorY) y = floorY;
+    if (wallOn) { const dd = wnx * (x - p.pos.x) + wnz * (z - p.pos.z) + 0.29; if (dd < 0) { x -= wnx * dd; z -= wnz * dd; } }
+    t.x[i] = x; t.y[i] = y; t.z[i] = z;
+  }
+
+  /** Malla de la cola: cinta con el ancho orientado hacia el costado del cuerpo y una torsión que crece con la velocidad. */
+  private skin(t: Tail, rx: number, ry: number, rz: number, time: number, sp1: number) {
+    const pos = t.pos.array as Float32Array, nor = t.nor.array as Float32Array;
+    for (let i = 0; i < t.n; i++) {
+      const a = Math.max(0, i - 1), b = Math.min(t.n - 1, i + 1);
+      let tx = t.x[b] - t.x[a], ty = t.y[b] - t.y[a], tz = t.z[b] - t.z[a];
+      const tl = Math.hypot(tx, ty, tz) || 1; tx /= tl; ty /= tl; tz /= tl;
+      // lado = derecha del cuerpo sin la componente a lo largo de la tela
+      const dot = rx * tx + ry * ty + rz * tz;
+      let sx = rx - tx * dot, sy = ry - ty * dot, sz = rz - tz * dot;
+      let sl = Math.hypot(sx, sy, sz);
+      if (sl < 1e-3) { sx = 0; sy = 0; sz = 1; sl = 1; }
+      sx /= sl; sy /= sl; sz /= sl;
+      const f = i / (t.n - 1), tw = Math.sin(time * 4.2 + t.ph + i * 0.8) * (0.15 + 1.2 * sp1) * f; // torsión
+      // n = t × s ; s' = s cos + n sin
+      const nx0 = ty * sz - tz * sy, ny0 = tz * sx - tx * sz, nz0 = tx * sy - ty * sx;
+      const c = Math.cos(tw), sn = Math.sin(tw);
+      sx = sx * c + nx0 * sn; sy = sy * c + ny0 * sn; sz = sz * c + nz0 * sn;
+      const nx = ty * sz - tz * sy, ny = tz * sx - tx * sz, nz = tx * sy - ty * sx;
+      const w = (t.w0 + (t.w1 - t.w0) * f) * 0.5;
+      const o = i * 6;
+      pos[o] = t.x[i] + sx * w; pos[o + 1] = t.y[i] + sy * w; pos[o + 2] = t.z[i] + sz * w;
+      pos[o + 3] = t.x[i] - sx * w; pos[o + 4] = t.y[i] - sy * w; pos[o + 5] = t.z[i] - sz * w;
+      nor[o] = nor[o + 3] = nx; nor[o + 1] = nor[o + 4] = ny; nor[o + 2] = nor[o + 5] = nz;
+    }
+    t.pos.needsUpdate = true; t.nor.needsUpdate = true;
+  }
+}
+
+interface Tail {
+  n: number; seg: number; w0: number; w1: number; ax: number; ay: number; az: number; ph: number;
+  x: Float32Array; y: Float32Array; z: Float32Array; px: Float32Array; py: Float32Array; pz: Float32Array;
+  pos: THREE.BufferAttribute; nor: THREE.BufferAttribute; mesh: THREE.Mesh;
+}
+function makeTail(n: number, seg: number, w0: number, w1: number, ax: number, ay: number, az: number, ph: number, mat: THREE.Material): Tail {
+  const g = new THREE.BufferGeometry();
+  const pos = new THREE.BufferAttribute(new Float32Array(n * 6), 3), nor = new THREE.BufferAttribute(new Float32Array(n * 6), 3);
+  pos.setUsage(THREE.DynamicDrawUsage); nor.setUsage(THREE.DynamicDrawUsage);
+  g.setAttribute("position", pos); g.setAttribute("normal", nor);
+  const idx: number[] = [];
+  for (let i = 0; i < n - 1; i++) { const a = i * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+  g.setIndex(idx);
+  const mesh = new THREE.Mesh(g, mat); mesh.frustumCulled = false; mesh.castShadow = true;
+  const f = () => new Float32Array(n);
+  return { n, seg, w0, w1, ax, ay, az, ph, x: f(), y: f(), z: f(), px: f(), py: f(), pz: f(), pos, nor, mesh };
 }

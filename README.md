@@ -10,7 +10,33 @@ npm run build      # dist/index.html (un solo archivo)
 npx tsc --noEmit   # comprobación de tipos
 ```
 
-## Esta versión (correcciones y optimización; aspecto, música y parkour sin cambios)
+## Esta versión (cinemáticas, tubo del suero, bufanda; aspecto, música, parkour y calidad gráfica sin cambios)
+
+1. **Cinemáticas.** `src/game/cine.ts` añade `Spring` (muelle amortiguado, subpasos ≤ 1/120 s, sin asignaciones) y `drift` (deriva orgánica lenta).
+   - Inicial (`intro.ts`, ahora la clase `IntroDirector`, 36,5 s): los guiones son curvas con pausas reales, pero cada canal (yaw, cabeceo, alabeo, fase del cuerpo, brazos, FOV)
+     pasa por un muelle con inercia: velocidad y aceleración continuas, giros de cabeza ≤ ~1 rad/s, sin tirones (aceleración angular máx. ~3 rad/s² frente a ~65 antes; posición del ojo ≤ 3 m/s² frente a 20).
+     Parpadeos, mirada con deriva que crece en las pausas, visión de túnel que se abre sola (`post.p.vig`) y sonido de calle amortiguado que se despeja (`hush`; la música no se toca).
+     Mismo relato: tumbado en la calle → abre los ojos → mira alrededor → su mano → se incorpora → su cuerpo → la calle → de pie → sus manos y el faro → se libera el juego sin corte
+     (la cabeza y la bufanda del modelo solo aparecen cuando la cámara ya se ha alejado >2,5 m).
+   - Final (`Engine.frameFinale`): misma secuencia (techo → máquina a la izquierda → ventana al atardecer a la derecha, sin frases), con mirada por muelles, deriva y respiración; cuello como pivote.
+2. **Hospital sin superficies compitiendo (z-fighting).** El tubo del suero tenía el poste, el brazo y la bolsa transparente con las MISMAS caras en el mismo plano. Ahora el soporte es de cilindros,
+   el brazo cruza el poste sin caras planas compartidas y la bolsa cuelga aparte (una sola malla transparente, `depthWrite:false`, con el líquido opaco dentro). En todo el cuarto se eliminaron
+   las caras coplanares (zócalos que se solapaban en las esquinas, marco de ventana, cama, silla, puerta, patas…); pantalla y LED del monitor llevan además `polygonOffset`.
+   Comprobado con un auditor automático sobre la escena real: 63 cajas, **0** pares de caras coplanares solapadas (antes 50+). Revisado también el cuerpo del jugador y los letreros de historia
+   (una sola malla de caras únicas) y la ciudad (ya resuelto con huecos en las caras y `polygonOffset` en neones).
+3. **Bufanda** (`body.ts`). Cuello de tela pegado al torso + nudo + **dos colas** (cadenas de Verlet de 8 y 7 puntos) que cuelgan por la espalda.
+   Gravedad, viento con ráfagas, arrastre del aire relativo (corriendo se tienden hacia atrás, al saltar se arrastran, al caer suben), aleteo y torsión según la velocidad, rigidez de doblez mínima.
+   Colisiones con ~18 esferas que siguen la pose real (cabeza, torso, brazos, cadera, piernas), la mochila (caja), el suelo bajo los pies y la pared (`Player.wallN` ahora es público).
+   Coste: ~15 puntos × 4 iteraciones, sin asignaciones por frame; la malla son dos cintas de 14–16 vértices.
+
+## Limitaciones
+- Todo se verificó en Chromium sin GPU real (SwiftShader), no en un teléfono: no hay medidas de FPS de dispositivo.
+- La bufanda no consulta los muros del mapa (solo el suelo bajo los pies y la pared en trepa/carrera por pared): en una esquina muy cerrada una cola podría asomar unos centímetros.
+- No hay auditor automático para los chunks de la ciudad; ahí se confía en la solución anterior.
+
+---
+
+## Versión anterior (correcciones y optimización)
 
 1. **Recuerdos en orden, sin repetirse.** El contador de faros es único (`Engine.foundCount`): el faro n-ésimo que se descubre, sea cual sea, da el recuerdo n
    (12 escenas y 12 frases distintas en `src/game/story.ts`); el 12.º es el del accidente y desencadena el derrumbe y el final. Volver a un faro ya descubierto no da nada.
