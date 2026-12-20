@@ -7,6 +7,8 @@ import { maskFaces } from "./faces";
 
 type RGB = [number, number, number];
 interface Inst { x: number; y: number; z: number; sx: number; sy: number; sz: number; r: number; g: number; b: number; st: number }
+/** Azotea registrada por la arquitectura: el equipamiento se coloca DESPUÉS, con comprobación de espacio libre (ver `dressRoofs`). */
+interface Roof { x0: number; z0: number; x1: number; z1: number; h: number; big: boolean; c: RGB }
 interface BoxOpts { c?: RGB; st?: number; col?: boolean; em?: boolean; det?: boolean; pc?: boolean }
 /** Hueco en una cara de caja (la cara de la torre desaparece detrás de un anuncio): coordenadas absolutas en los ejes (u, w) de la cara. */
 interface Hole { f: number; u0: number; u1: number; w0: number; w1: number; cells: number[] }
@@ -62,6 +64,12 @@ class Builder {
   cb: number[] = [];
   /** Colisión de props (farolas, postes, mástiles, antenas, aires, barandillas…): va APARTE de cb para no alterar el índice que usa genDetail. */
   pc: number[] = [];
+  roofs: Roof[] = [];
+  /** Fachadas altas apoyadas en el suelo (aires de pared, bajantes). */
+  hosts: number[] = [];
+  // ---- ocupación: índice espacial de TODO lo colocado (sólidos, detalle y emisivos). Lo que se añade después (props) solo entra si el hueco está libre.
+  private occ = new Map<number, number[]>();
+  private oc: number[] = [];
   static key(x: number, z: number) {
     const ix = clamp(Math.floor((x - CH_ORG) / CH), 0, NCH - 1);
     const iz = clamp(Math.floor((z - CH_ORG) / CH), 0, NCH - 1);
@@ -72,6 +80,30 @@ class Builder {
     if (!a) { a = []; map.set(key, a); }
     a.push(i);
   }
+  private index(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) {
+    const id = this.oc.length / 6;
+    this.oc.push(x0, y0, z0, x1, y1, z1);
+    for (let i = Math.floor(x0 / 8); i <= Math.floor(x1 / 8); i++) for (let j = Math.floor(z0 / 8); j <= Math.floor(z1 / 8); j++) {
+      const k = i * 8192 + j;
+      const l = this.occ.get(k);
+      if (l) l.push(id); else this.occ.set(k, [id]);
+    }
+  }
+  /** Reserva un volumen (copas de árbol, carteles) sin dibujar nada: lo que se coloque después no podrá entrar en él. */
+  reserve(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) { this.index(x0, y0, z0, x1, y1, z1); }
+  /** ¿Está libre el volumen? (nada colocado antes lo atraviesa; el simple contacto es libre). */
+  free(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, tol = 0.03): boolean {
+    const oc = this.oc;
+    for (let i = Math.floor(x0 / 8); i <= Math.floor(x1 / 8); i++) for (let j = Math.floor(z0 / 8); j <= Math.floor(z1 / 8); j++) {
+      const l = this.occ.get(i * 8192 + j);
+      if (!l) continue;
+      for (let q = 0; q < l.length; q++) {
+        const o = l[q] * 6;
+        if (oc[o] < x1 - tol && oc[o + 3] > x0 + tol && oc[o + 1] < y1 - tol && oc[o + 4] > y0 + tol && oc[o + 2] < z1 - tol && oc[o + 5] > z0 + tol) return false;
+      }
+    }
+    return true;
+  }
   box(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, o: BoxOpts = {}): Inst | null {
     const sx = x1 - x0, sy = y1 - y0, sz = z1 - z0;
     if (sx <= 0.001 || sy <= 0.001 || sz <= 0.001) return null;
@@ -79,8 +111,11 @@ class Builder {
     const i: Inst = { x: (x0 + x1) / 2, y: (y0 + y1) / 2, z: (z0 + z1) / 2, sx, sy, sz, r: c[0], g: c[1], b: c[2], st: o.st ?? 0 };
     const key = Builder.key(i.x, i.z);
     this.push(o.em ? this.emis : o.det ? this.det : this.solid, key, i);
-    if (o.col !== false && !o.em && !o.det) this.cb.push(x0, y0, z0, x1, y1, z1);
-    else if (o.pc) this.pc.push(x0, y0, z0, x1, y1, z1);
+    this.index(x0, y0, z0, x1, y1, z1);
+    if (o.col !== false && !o.em && !o.det) {
+      this.cb.push(x0, y0, z0, x1, y1, z1);
+      if (y0 <= 0.5 && sy > 8 && sx >= 5 && sz >= 5) this.hosts.push(x0, y0, z0, x1, y1, z1);
+    } else if (o.pc) this.pc.push(x0, y0, z0, x1, y1, z1);
     return i;
   }
   // caja por centro/tamaño
@@ -169,13 +204,18 @@ class FaceBuf {
   }
 }
 
-function tree(b: Builder, x: number, z: number, s: number, rng: Rng) {
+/** Árbol con espacio propio: tronco + copa deben caber sin tocar nada y reservan su volumen (los árboles no se solapan ni nacen dentro de muros/edificios). */
+function tree(b: Builder, x: number, z: number, s: number, rng: Rng): boolean {
+  const k = 2.2 * s;
+  if (!b.free(x - k, 0, z - k, x + k, 6.2 * s, z + k)) return false;
+  b.reserve(x - k, 0, z - k, x + k, 6.2 * s, z + k);
   b.cbx(x, z, 0.5 * s, 0.5 * s, 0, 2.6 * s, { c: [0.45, 0.33, 0.25], col: true });
   const cols: RGB[] = [[0.12, 0.28, 0.12], [0.25, 0.34, 0.1], [0.14, 0.3, 0.26], [0.55, 0.42, 0.1], [0.4, 0.12, 0.08]];
   const c = pick(cols, rng);
-  for (let k = 0; k < 3; k++) {
-    b.blob(x + (rng() - 0.5) * 1.6 * s, (2.6 + k * 0.9) * s, z + (rng() - 0.5) * 1.6 * s, (2.3 - k * 0.45) * s, (1.8 - k * 0.3) * s, (2.3 - k * 0.45) * s, tn(c, rng, 0.2));
+  for (let q = 0; q < 3; q++) {
+    b.blob(x + (rng() - 0.5) * 1.0 * s, (2.6 + q * 0.9) * s, z + (rng() - 0.5) * 1.0 * s, (2.0 - q * 0.4) * s, (1.8 - q * 0.3) * s, (2.0 - q * 0.4) * s, tn(c, rng, 0.2));
   }
+  return true;
 }
 
 function parkourStairs(b: Builder, x: number, z: number, dx: number, dz: number, count: number, run: number, width: number, tint: RGB, rng: Rng) {
@@ -239,36 +279,130 @@ function spiralStairs(b: Builder, cx: number, cz: number, w: number, d: number, 
   }
 }
 
-function roofDetails(b: Builder, x0: number, z0: number, x1: number, z1: number, h: number, rng: Rng, tint: RGB, big: boolean) {
+const GREY: RGB = [0.62, 0.64, 0.66], DARK: RGB = [0.2, 0.21, 0.23], RUST: RGB = [0.55, 0.28, 0.16], WHITE: RGB = [0.85, 0.85, 0.82];
+const DET = { det: true, pc: true } as const;
+const DETF = { det: true, pc: false } as const; // piezas finas: decoración sin colisión propia
+
+/**
+ * Equipamiento de una azotea, colocado al final con el espacio ya conocido: cada pieza solo entra si su volumen está libre y siempre
+ * descansa sobre la propia azotea. Composición fija (no al azar): fila de equipos alineada con un colector de tubería detrás de ellos
+ * (apoyado en soportes, termina en el primer y el último equipo), casetón de escalera en una esquina, depósito sobre patas en la esquina
+ * opuesta y, en azoteas grandes, un mástil con base. Parapeto o barandilla con montantes, nunca barras sin apoyo.
+ */
+function dressRoof(b: Builder, r: Roof) {
+  const { x0, z0, x1, z1, h: top } = r;
   const w = x1 - x0, d = z1 - z0;
   if (w < 6 || d < 6) return;
+  const rng = mulberry32(Math.floor(hash2(Math.round(x0 * 7), Math.round(z0 * 7), 9091) * 1e9));
+  let m = 0.7;
+  // --- borde: parapeto (con un lado abierto) o barandilla
   if (rng() < 0.38) {
-    const open = Math.floor(rng() * 4);
-    const t = 0.45, ph = 1.1, c = tn(tint, rng, 0.05);
-    if (open !== 0) b.box(x0, h, z0, x1, h + ph, z0 + t, { c });
-    if (open !== 1) b.box(x0, h, z1 - t, x1, h + ph, z1, { c });
-    if (open !== 2) b.box(x0, h, z0 + t, x0 + t, h + ph, z1 - t, { c });
-    if (open !== 3) b.box(x1 - t, h, z0 + t, x1, h + ph, z1 - t, { c });
+    const open = Math.floor(rng() * 4), t = 0.45, ph = 1.1;
+    const seg = [[x0, z0, x1, z0 + t], [x0, z1 - t, x1, z1], [x0, z0 + t, x0 + t, z1 - t], [x1 - t, z0 + t, x1, z1 - t]];
+    seg.forEach((q, i) => { if (i !== open && b.free(q[0], top, q[1], q[2], top + ph, q[3])) b.box(q[0], top, q[1], q[2], top + ph, q[3], { c: r.c }); });
+    m = t + 0.7;
+  } else if (rng() < 0.16) {
+    const rh = 1.05, t = 0.06, step = 8;
+    {
+      const edge = (ax: number, ay: number, bx: number, by: number) => {
+        const L = Math.hypot(bx - ax, by - ay), n = Math.max(1, Math.ceil(L / step));
+        if (!b.free(Math.min(ax, bx) - t, top, Math.min(ay, by) - t, Math.max(ax, bx) + t, top + rh, Math.max(ay, by) + t, 0.1)) return;
+        for (const hy of [rh, rh * 0.5]) b.box(Math.min(ax, bx), top + hy, Math.min(ay, by), Math.max(ax, bx) + (ax === bx ? t : 0), top + hy + t, Math.max(ay, by) + (ay === by ? t : 0), { c: DARK, ...DET });
+        for (let i = 0; i <= n; i++) {
+          const px = Math.min(Math.max(ax + ((bx - ax) * i) / n, x0), x1 - t), pz = Math.min(Math.max(ay + ((by - ay) * i) / n, z0), z1 - t);
+          b.box(px, top, pz, px + t, top + rh, pz + t, { c: DARK, ...DET });
+        }
+      };
+      edge(x0, z0, x1, z0); edge(x0, z1 - t, x1, z1 - t); edge(x0, z0, x0, z1); edge(x1 - t, z0, x1 - t, z1);
+    }
+    m = 0.9;
   }
+  const ax0 = x0 + m, az0 = z0 + m, ax1 = x1 - m, az1 = z1 - m;
+  const corner = Math.floor(rng() * 4);
+  // --- casetón de escalera en una esquina
   if (rng() < 0.4 && w > 9 && d > 9) {
-    const sx = rng() < 0.5 ? x0 + 1.4 : x1 - 1.4 - 4.5;
-    const sz = rng() < 0.5 ? z0 + 1.4 : z1 - 1.4 - 4.5;
-    b.box(sx, h, sz, sx + 4.5, h + rr(rng, 2.8, 3.6), sz + 4.5, { c: tn(tint, rng, 0.08) });
+    const hp = rr(rng, 2.8, 3.6), sx = corner & 1 ? ax1 - 4.5 : ax0, sz = corner & 2 ? az1 - 4.5 : az0;
+    if (b.free(sx, top, sz, sx + 4.5, top + hp, sz + 4.5)) b.box(sx, top, sz, sx + 4.5, top + hp, sz + 4.5, { c: r.c });
   }
-  const nAC = Math.floor(rng() * 3);
-  for (let i = 0; i < nAC; i++) {
-    const px = rr(rng, x0 + 2.5, x1 - 4.5), pz = rr(rng, z0 + 2.5, z1 - 4.5);
-    b.box(px, h, pz, px + 2.2, h + rr(rng, 1.0, 1.7), pz + 1.4, { c: [0.6, 0.62, 0.64], st: 0 });
+  // --- fila de equipos + colector (eje largo de la azotea, borde contrario al casetón)
+  const alongX = w >= d, L = alongX ? ax1 - ax0 : az1 - az0;
+  const nMax = Math.min(4, Math.floor((L - 2) / 3));
+  if (nMax >= 1 && rng() < 0.6) {
+    const n = 1 + Math.floor(rng() * nMax), hu = rr(rng, 1.0, 1.5), len = n * 3.0 - 0.8;
+    const lowSide = (alongX ? corner & 2 : corner & 1) ? true : false; // el lado contrario al casetón
+    const u0 = (alongX ? ax0 : az0) + 1 + rng() * Math.max(0, L - 2 - len);
+    const lo = alongX ? az0 : ax0, hi = alongX ? az1 : ax1;
+    // colector a 0,22 m del borde útil; equipos detrás (hacia el interior); en el otro lado se invierte
+    const tryRow = (low: boolean): boolean => {
+      const pv0 = low ? lo : hi - 0.22, pv1 = pv0 + 0.22;
+      const uv0 = low ? pv1 : pv0 - 1.4, uv1 = uv0 + 1.4;
+      const v0 = Math.min(pv0, uv0), v1 = Math.max(pv1, uv1);
+      const fr = alongX ? b.free(u0, top, v0, u0 + len, top + hu + 0.1, v1) : b.free(v0, top, u0, v1, top + hu + 0.1, u0 + len);
+      if (!fr) return false;
+      const bx = (ua: number, va: number, ub: number, vb: number, ya: number, yb: number, o: BoxOpts) => (alongX ? b.box(ua, ya, va, ub, yb, vb, o) : b.box(va, ya, ua, vb, yb, ub, o));
+      for (let i = 0; i < n; i++) {
+        const ua = u0 + i * 3.0;
+        bx(ua, uv0, ua + 2.2, uv1, top, top + hu, { c: GREY, ...DET });
+        bx(ua + 0.35, uv0 + 0.2, ua + 1.85, uv1 - 0.2, top + hu, top + hu + 0.08, { c: DARK, ...DETF });
+        if (i < n - 1) bx(ua + 2.2 + 0.32, pv0, ua + 2.2 + 0.48, pv1, top, top + 0.45, { c: DARK, ...DET }); // soporte del colector entre equipos
+      }
+      bx(u0, pv0, u0 + len, pv1, top + 0.45, top + 0.67, { c: RUST, ...DET });
+      return true;
+    };
+    if (!tryRow(lowSide)) tryRow(!lowSide);
   }
-  if (big && rng() < 0.3) {
-    const px = rr(rng, x0 + 2, x1 - 2), pz = rr(rng, z0 + 2, z1 - 2);
-    const mh = rr(rng, 9, 18);
-    b.cbx(px, pz, 0.35, 0.35, h, h + mh, { c: [0.3, 0.3, 0.32], col: false, pc: true });
-    b.cbx(px, pz, 0.7, 0.7, h + mh, h + mh + 0.7, { em: true, pc: true, c: [5, 0.25, 0.12] });
+  // --- depósito sobre patas (esquina opuesta al casetón)
+  if (r.big && rng() < 0.3 && w > 12 && d > 12) {
+    const c2 = corner ^ 3, tx = c2 & 1 ? ax1 - 2.8 : ax0, tz = c2 & 2 ? az1 - 2.8 : az0;
+    if (b.free(tx, top, tz, tx + 2.8, top + 3.7, tz + 2.8)) {
+      for (const [lx, lz] of [[0.1, 0.1], [2.5, 0.1], [0.1, 2.5], [2.5, 2.5]]) b.box(tx + lx, top, tz + lz, tx + lx + 0.2, top + 1.4, tz + lz + 0.2, { c: DARK, ...DET });
+      b.box(tx, top + 1.4, tz, tx + 2.8, top + 3.7, tz + 2.8, { c: RUST, ...DET });
+    }
   }
-  if (rng() < 0.09) {
-    const n = pick(NEON, rng);
-    b.box(x0 - 0.1, h - 1.4, z1 + 0.04, x1 + 0.1, h - 1.0, z1 + 0.2, { em: true, c: n });
+  // --- mástil con placa base, travesaños y baliza roja en la punta
+  if (r.big && rng() < 0.32) {
+    const hg = rr(rng, 9, 18);
+    for (let tr = 0; tr < 5; tr++) {
+      const mx = rr(rng, ax0 + 2, ax1 - 2), mz = rr(rng, az0 + 2, az1 - 2);
+      if (!b.free(mx - 0.9, top, mz - 0.9, mx + 0.9, top + hg + 0.9, mz + 0.9)) continue;
+      b.box(mx - 0.35, top, mz - 0.35, mx + 0.35, top + 0.12, mz + 0.35, { c: DARK, ...DETF });
+      b.box(mx - 0.15, top + 0.12, mz - 0.15, mx + 0.15, top + 0.12 + hg, mz + 0.15, { c: DARK, ...DET });
+      for (let k = 1; k <= 3; k++) { const yy = top + 0.12 + hg * (0.3 + 0.2 * k); b.box(mx - 0.75, yy, mz - 0.04, mx + 0.75, yy + 0.05, mz + 0.04, { c: DARK, ...DETF }); }
+      b.box(mx - 0.2, top + 0.12 + hg, mz - 0.2, mx + 0.2, top + 0.12 + hg + 0.4, mz + 0.2, { em: true, pc: true, c: [5, 0.25, 0.12] });
+      break;
+    }
+  }
+  // --- rótulo de neón pegado a la fachada +Z justo bajo el borde
+  if (rng() < 0.09 && b.free(x0 + 0.3, top - 1.4, z1, x1 - 0.3, top - 1.0, z1 + 0.16)) {
+    b.box(x0 + 0.3, top - 1.4, z1, x1 - 0.3, top - 1.0, z1 + 0.16, { em: true, c: pick(NEON, rng) });
+  }
+}
+
+/** Aires de pared y bajantes: siempre pegados a una fachada continua (sin nada delante ni dentro) y la bajante apoyada en el suelo con abrazaderas. */
+function dressFacades(b: Builder) {
+  const hs = b.hosts, n = hs.length / 6;
+  const H = (i: number, k: number) => hash2(i, k, 9091);
+  for (let i = 0; i < n; i++) {
+    const o = i * 6, x0 = hs[o], z0 = hs[o + 2], x1 = hs[o + 3], top = hs[o + 4], z1 = hs[o + 5];
+    const sx = x1 - x0, sz = z1 - z0, sy = top;
+    if (sy > 10 && H(i, 25) < 0.5) {
+      const nU = 2 + ((H(i, 26) * 5) | 0);
+      for (let j = 0; j < nU; j++) {
+        const face = (H(i, 27 + j) * 4) | 0, t = H(i, 40 + j);
+        const yy = 3.6 * (1 + ((H(i, 50 + j) * Math.max(1, sy / 3.6 - 3)) | 0)) + 0.55;
+        const px = x0 + 1 + (sx - 3) * t, pz = z0 + 1 + (sz - 3) * t;
+        const q = face === 0 ? [px, z1, px + 1.0, z1 + 0.45] : face === 1 ? [px, z0 - 0.45, px + 1.0, z0] : face === 2 ? [x1, pz, x1 + 0.45, pz + 1.0] : [x0 - 0.45, pz, x0, pz + 1.0];
+        if (b.free(q[0], yy, q[1], q[2], yy + 0.65, q[3])) b.box(q[0], yy, q[1], q[2], yy + 0.65, q[3], { c: WHITE, ...DET });
+      }
+    }
+    if (sy > 8 && H(i, 60) < 0.35) {
+      const t = 0.5 + (sz - 1) * H(i, 61), pz = z0 + t, py1 = top - 0.9;
+      if (b.free(x1, 0, pz - 0.1, x1 + 0.45, top, pz + 0.3)) {
+        b.box(x1, 0, pz, x1 + 0.2, py1, pz + 0.2, { c: DARK, ...DET });
+        b.box(x1, py1, pz - 0.1, x1 + 0.4, py1 + 0.4, pz + 0.3, { c: DARK, ...DET }); // tolva superior
+        for (let y = 1.8; y < py1 - 0.5; y += 3.6) b.box(x1, y - 0.1, pz - 0.04, x1 + 0.28, y + 0.1, pz + 0.24, { c: DARK, ...DETF }); // abrazaderas
+      }
+    }
   }
 }
 
@@ -329,15 +463,18 @@ export class World {
       }
     }
     report?.(0.56, "Puentes y viaductos");
-    this.genBridges(b, rng0);
-    this.genRoads(b, mulberry32(777));
-    await this.slice(report, 0.6, "Calzadas");
     this.genViaducts(b, mulberry32(4242));
+    this.genBridges(b, rng0);
     this.genBoundary();
-    await this.slice(report, 0.64, "Rótulos");
+    await this.slice(report, 0.6, "Rótulos");
     this.genSigns(mulberry32(31337));
+    for (const v of this.signVols) b.reserve(v[0], v[1], v[2], v[3], v[4], v[5]);
+    await this.slice(report, 0.64, "Calzadas");
+    // primero la estructura completa; después, y solo en los huecos libres, el equipamiento (coches, farolas, azoteas, fachadas, postes)
+    this.genRoads(b, mulberry32(777));
     await this.slice(report, 0.68, "Detalle urbano");
-    this.genDetail(b);
+    for (const r of b.roofs) dressRoof(b, r);
+    dressFacades(b);
     await this.slice(report, 0.74, "Servicios urbanos");
     this.genUtilities(b);
     this.seal(b);
@@ -462,7 +599,7 @@ export class World {
         } else {
           b.box(x0, 0, z0, x1, h, z1, { c, st: style });
         }
-        roofDetails(b, x0, z0, x1, z1, h, rng, tint, k[i][j] >= 5);
+        b.roofs.push({ x0, z0, x1, z1, h, big: k[i][j] >= 5, c });
       }
     }
     this.terraces.set(`${bi},${bj}`, { cells });
@@ -472,6 +609,10 @@ export class World {
     const n = 4;
     const bridge = (ax0: number, ax1: number, az0: number, az1: number, y: number, alongX: boolean) => {
       const c: RGB = [0.5, 0.5, 0.52];
+      const len0 = alongX ? ax1 - ax0 : az1 - az0;
+      // un puente solo existe si su volumen (y el pilar central, si lo lleva) está libre: no cruza viaductos, calles elevadas ni nada colocado antes
+      if (!b.free(ax0, y - 1.0, az0, ax1, y + 0.9, az1)) return;
+      if (len0 > 30 && !b.free((ax0 + ax1) / 2 - 1.6, 0, (az0 + az1) / 2 - 1.6, (ax0 + ax1) / 2 + 1.6, y - 1.0, (az0 + az1) / 2 + 1.6)) return;
       b.box(ax0, y - 1.0, az0, ax1, y, az1, { c, st: 0 });
       const t = 0.4, ph = 0.9;
       if (alongX) {
@@ -545,7 +686,7 @@ export class World {
           if (Math.abs(px - R.cx) + sw / 2 < R.w / 2 && Math.abs(pz - R.cz) + sw / 2 < R.d / 2) {
             const sH = rr(rng, 16, Math.min(60, H * 0.7)) + idx;
             b.cbx(px, pz, sw, sw, 0, sH, { c: tn(tint, rng, 0.08), st: pick([1, 2, 3], rng) });
-            roofDetails(b, px - sw / 2, pz - sw / 2, px + sw / 2, pz + sw / 2, sH, rng, tint, false);
+            b.roofs.push({ x0: px - sw / 2, z0: pz - sw / 2, x1: px + sw / 2, z1: pz + sw / 2, h: sH, big: false, c: tint });
           }
         }
       });
@@ -566,8 +707,9 @@ export class World {
       b.cbx(cx, cz, w + 9, d + 9, H * 0.58, H * 0.58 + 6, { c: tn(tint, rng, 0.05), st: 3 });
       if (rng() < 0.6) b.cbx(cx, cz, w + 5, d + 5, H * 0.82, H * 0.82 + 3.5, { c: tn(tint, rng, 0.05), st: 0 });
       b.cbx(cx, cz, w * 0.55, d * 0.55, H, H + 9, { c: tn(tint, rng, 0.05), st: 2 });
-      b.cbx(cx, cz, 0.6, 0.6, H + 9, H + 9 + rr(rng, 20, 40), { c: [0.3, 0.3, 0.32], col: false, pc: true });
-      b.cbx(cx, cz, 1.0, 1.0, H + 40, H + 41, { em: true, pc: true, c: [5, 0.25, 0.12] });
+      const mh = rr(rng, 20, 40);
+      b.cbx(cx, cz, 0.6, 0.6, H + 9, H + 9 + mh, { c: [0.3, 0.3, 0.32], col: false, pc: true });
+      b.cbx(cx, cz, 1.0, 1.0, H + 9 + mh, H + 10 + mh, { em: true, pc: true, c: [5, 0.25, 0.12] });
       if (rng() < 0.5) {
         const sx = cx + (rng() < 0.5 ? -1 : 1) * (w / 2 + 12);
         const sz2 = cz + (rng() < 0.5 ? -1 : 1) * (d / 2 + 6);
@@ -577,6 +719,7 @@ export class World {
         }
       }
       if (H > 90) this.shafts.push({ cx, cz, w, d, H, inst: main });
+      b.roofs.push({ x0: cx - w / 2, z0: cz - d / 2, x1: cx + w / 2, z1: cz + d / 2, h: H, big: true, c });
     }
   }
 
@@ -599,7 +742,7 @@ export class World {
         b.cbx(px, pz, 2.4, 2.4, 0, y0, { c: tn(tint, rng, 0.04), st: 0 });
       }
     }
-    roofDetails(b, cx - sx / 2, cz - sz / 2, cx + sx / 2, cz + sz / 2, y1, rng, tint, true);
+    b.roofs.push({ x0: cx - sx / 2, z0: cz - sz / 2, x1: cx + sx / 2, z1: cz + sz / 2, h: y1, big: true, c });
     // peldaños de parkour paralelos a la losa, con salto final hacia la azotea
     const side = rng() < 0.5 ? -1 : 1;
     if (alongX) parkourStairs(b, cx - L / 2 + 2, cz + side * (W / 2 + 2.4 + 3.5), 1, 0, 7, 4.5, 7, tint, rng);
@@ -626,6 +769,7 @@ export class World {
   private feature(b: Builder, Q: Rect, rng: Rng, tint: RGB, f: string) {
     switch (f) {
       case "pillars": {
+        // retícula regular de pilares; las vigas solo unen dos pilares contiguos y se apoyan en ambos (a tope, sin atravesarlos)
         const sp = rr(rng, 7, 9.5);
         const nx = Math.floor(Q.w / sp), nz = Math.floor(Q.d / sp);
         const hs: number[][] = [];
@@ -639,21 +783,25 @@ export class World {
             if (i > 0 && rng() < 0.35) {
               const ph = Math.min(hs[i - 1][j], h);
               const ppx = Q.x0 + sp * (i - 0.5) + (Q.w - nx * sp) / 2;
-              b.box(ppx, ph - 1.3, pz - 0.7, px, ph, pz + 0.7, { c: tn(tint, rng, 0.05), st: 0 });
+              b.box(ppx + 0.9, ph - 1.3, pz - 0.7, px - 0.9, ph, pz + 0.7, { c: tn(tint, rng, 0.05), st: 0 });
             }
           }
         }
         break;
       }
       case "walls": {
+        // muros paralelos alineados a un mismo borde y cada vez más altos: una escalera de parkour, no piezas sueltas
         const alongX = rng() < 0.5;
         const rows = Math.floor((alongX ? Q.d : Q.w) / 6.5);
+        const hts = [1.0, 1.3, 1.6, 2.0, 2.4, 3.0, 3.6];
+        const flip = rng() < 0.5;
+        const Lq = alongX ? Q.w : Q.d;
+        const len = Math.max(9, Math.floor(Lq * 0.8));
         for (let r = 0; r < rows; r++) {
           const pos = (alongX ? Q.z0 : Q.x0) + 3 + r * 6.5;
-          const len = rr(rng, 9, (alongX ? Q.w : Q.d) * 0.9);
-          const start = (alongX ? Q.x0 : Q.z0) + rng() * ((alongX ? Q.w : Q.d) - len);
-          const h = pick([1.0, 1.3, 1.6, 2.0, 2.4, 3.0, 3.6], rng);
+          const h = hts[Math.min(hts.length - 1, flip ? rows - 1 - r : r)];
           const c = tn(tint, rng, 0.06);
+          const start = (alongX ? Q.x0 : Q.z0) + (r % 2 ? Lq - len : 0);
           if (alongX) b.box(start, 0, pos - 0.4, start + len, h, pos + 0.4, { c, st: 0 });
           else b.box(pos - 0.4, 0, start, pos + 0.4, h, start + len, { c, st: 0 });
         }
@@ -661,13 +809,15 @@ export class World {
       }
       case "zigg": {
         const half = Math.min(Q.w, Q.d) / 2 - 0.5;
+        let topY = 0;
         for (let s = 0; s < 8; s++) {
           const hs = half - s * 1.8;
           if (hs < 2) break;
-          b.cbx(Q.cx, Q.cz, hs * 2, hs * 2, 0, (s + 1) * 0.5, { c: tn(tint, rng, 0.03), st: 0 });
+          topY = (s + 1) * 0.5;
+          b.cbx(Q.cx, Q.cz, hs * 2, hs * 2, 0, topY, { c: tn(tint, rng, 0.03), st: 0 });
         }
-        b.cbx(Q.cx, Q.cz, 3, 3, 4, 11, { c: tn(tint, rng, 0.04), st: 0 });
-        b.cbx(Q.cx, Q.cz, 0.5, 0.5, 11, 14, { em: true, pc: true, c: pick(NEON, rng) });
+        b.cbx(Q.cx, Q.cz, 3, 3, topY, topY + 7, { c: tn(tint, rng, 0.04), st: 0 });
+        b.cbx(Q.cx, Q.cz, 0.5, 0.5, topY + 7, topY + 10, { em: true, pc: true, c: pick(NEON, rng) });
         break;
       }
       case "monolith": {
@@ -685,24 +835,29 @@ export class World {
           b.box(Q.cx + T / 2, 5, Q.cz - 0.3, Q.cx + T / 2 + 0.2, 1 + H * 0.85, Q.cz + 0.3, { em: true, c: n });
           b.box(Q.cx - T / 2 - 0.2, 5, Q.cz - 0.3, Q.cx - T / 2, 1 + H * 0.85, Q.cz + 0.3, { em: true, c: n });
         }
-        for (let i = 0; i < 3; i++) tree(b, Q.x0 + 3 + rng() * (Q.w - 6), Q.z0 + 3 + rng() * (Q.d - 6), 1, rng);
+        // arbolado: cuatro esquinas de la parcela, siempre fuera de la base del monolito
+        for (const [sxn, szn] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) tree(b, Q.cx + sxn * (Q.w / 2 - 3.5), Q.cz + szn * (Q.d / 2 - 3.5), 1, rng);
         break;
       }
       case "containers": {
+        // patio de contenedores: calles de 3,2 m entre hileras, bloques de pilas con la misma altura por bahía (altura creciente hacia el fondo),
+        // un color por pila y huecos solo al final de cada hilera. Cada contenedor apoya entero sobre el de abajo.
         const alongX = rng() < 0.5;
         const rowsN = Math.floor((alongX ? Q.d : Q.w) / 5.6);
+        const cols = Math.floor((alongX ? Q.w : Q.d) / 12.4);
+        const hStep = 1 + Math.floor(rng() * 2);
+        const rev = rng() < 0.5;
         for (let r = 0; r < rowsN; r++) {
           const pos = (alongX ? Q.z0 : Q.x0) + 2.8 + r * 5.6;
-          const cols = Math.floor((alongX ? Q.w : Q.d) / 12.4);
-          for (let cI = 0; cI < cols; cI++) {
-            if (rng() < 0.18) continue;
+          const col = pick(CONTAINER, rng);
+          const stackH = Math.min(3, 1 + Math.floor(((rev ? rowsN - 1 - r : r) * hStep) / Math.max(1, rowsN - 1) * 2 + 0.01));
+          const used = cols - (rng() < 0.3 ? 1 : 0);
+          for (let cI = 0; cI < used; cI++) {
             const along = (alongX ? Q.x0 : Q.z0) + 6.2 + cI * 12.4;
-            const stack = 1 + Math.floor(rng() * rng() * 3.4);
-            const col = pick(CONTAINER, rng);
-            for (let s = 0; s < stack; s++) {
-              const cc = tn(col, rng, 0.1);
-              if (alongX) b.cbx(along, pos, 12, 2.4, s * 2.6, (s + 1) * 2.6, { c: cc, st: 5 });
-              else b.cbx(pos, along, 2.4, 12, s * 2.6, (s + 1) * 2.6, { c: cc, st: 5 });
+            for (let s2 = 0; s2 < stackH; s2++) {
+              const cc = tn(col, rng, 0.05);
+              if (alongX) b.cbx(along, pos, 12, 2.4, s2 * 2.6, (s2 + 1) * 2.6, { c: cc, st: 5 });
+              else b.cbx(pos, along, 2.4, 12, s2 * 2.6, (s2 + 1) * 2.6, { c: cc, st: 5 });
             }
           }
         }
@@ -711,42 +866,57 @@ export class World {
       case "warehouse": {
         const w = Math.min(Q.w - 2, rr(rng, 20, 30)), d = Math.min(Q.d - 2, rr(rng, 18, 26)), h = rr(rng, 9, 14);
         b.cbx(Q.cx, Q.cz, w, d, 0, h, { c: tn(tint, rng, 0.08), st: pick([0, 3, 2], rng) });
-        for (let i = 0; i < 4; i++) b.cbx(Q.cx - w / 2 + 3 + i * ((w - 6) / 3), Q.cz, 2.0, 1.6, h, h + rr(rng, 1.8, 3.4), { c: [0.55, 0.57, 0.6] });
+        const uh = rr(rng, 1.8, 3.0);
+        for (let i = 0; i < 4; i++) b.cbx(Q.cx - w / 2 + 3 + i * ((w - 6) / 3), Q.cz, 2.0, 1.6, h, h + uh, { c: [0.55, 0.57, 0.6] });
         const sx = Q.cx + w / 2 + 0.2;
         parkourStairs(b, sx, Q.cz - d / 2 + 4, 1, 0, Math.min(4, Math.floor((Q.x1 - sx) / 4.5)), 4.5, 6, tint, rng);
         break;
       }
       case "pipes": {
+        // rack de tuberías: haz de 3 tubos en contacto sobre travesaños, que descansan en pórticos de dos pilares; cada haz termina en un pórtico
         const alongX = rng() < 0.5;
         const len = alongX ? Q.w - 2 : Q.d - 2;
         const lanes = 3;
+        const cc: RGB[] = [[0.9, 0.5, 0.2], [0.6, 0.62, 0.65], [0.3, 0.6, 0.7]];
         for (let l = 0; l < lanes; l++) {
           const off = (l - 1) * 8;
           const px = alongX ? Q.cx : Q.cx + off, pz = alongX ? Q.cz + off : Q.cz;
           const m = Math.floor(len / 8);
           for (let i = 0; i <= m; i++) {
             const t = -len / 2 + (i * len) / m;
-            b.cbx(alongX ? px + t : px - 1.2, alongX ? pz - 1.2 : pz + t, 1, 1, 0, 6.5, { c: [0.45, 0.45, 0.47] });
-            b.cbx(alongX ? px + t : px + 1.2, alongX ? pz + 1.2 : pz + t, 1, 1, 0, 6.5, { c: [0.45, 0.45, 0.47] });
+            const qx = alongX ? px + t : px, qz = alongX ? pz : pz + t;
+            for (const sgn of [-1, 1]) b.cbx(alongX ? qx : qx + sgn * 1.2, alongX ? qz + sgn * 1.2 : qz, 1, 1, 0, 6.1, { c: [0.45, 0.45, 0.47] });
+            // travesaño sobre los dos pilares (el haz de tubos descansa en él)
+            if (alongX) b.cbx(qx, qz, 1, 3.7, 6.1, 6.5, { c: [0.45, 0.45, 0.47] }); else b.cbx(qx, qz, 3.7, 1, 6.1, 6.5, { c: [0.45, 0.45, 0.47] });
           }
-          const cc: RGB[] = [[0.9, 0.5, 0.2], [0.6, 0.62, 0.65], [0.3, 0.6, 0.7]];
           for (let p = 0; p < 3; p++) {
-            const o2 = (p - 1) * 0.95;
-            if (alongX) b.cbx(px, pz + o2, len, 0.8, 6.5, 7.3, { c: cc[p], st: 5 });
-            else b.cbx(px + o2, pz, 0.8, len, 6.5, 7.3, { c: cc[p], st: 5 });
+            const o2 = (p - 1) * 0.9;
+            if (alongX) b.cbx(px, pz + o2, len, 0.9, 6.5, 7.4, { c: cc[p], st: 5 });
+            else b.cbx(px + o2, pz, 0.9, len, 6.5, 7.4, { c: cc[p], st: 5 });
           }
         }
         break;
       }
       case "garden":
       default: {
-        const n = 8 + Math.floor(rng() * 8);
-        for (let i = 0; i < n; i++) tree(b, Q.x0 + 2 + rng() * (Q.w - 4), Q.z0 + 2 + rng() * (Q.d - 4), rr(rng, 0.9, 1.8), rng);
-        for (let i = 0; i < 3; i++) {
-          const px = Q.x0 + 4 + rng() * (Q.w - 8), pz = Q.z0 + 4 + rng() * (Q.d - 8);
-          const h = rr(rng, 0.5, 4);
-          const alongX = rng() < 0.5;
-          b.cbx(px, pz, alongX ? rr(rng, 4, 9) : 0.8, alongX ? 0.8 : rr(rng, 4, 9), 0, h, { c: tn(tint, rng, 0.06), st: 0 });
+        // jardín: bancales bajos paralelos y árboles en retícula con holgura (ninguno toca un muro ni a otro árbol)
+        const alongX = rng() < 0.5;
+        const lenB = Math.min(9, (alongX ? Q.w : Q.d) - 8);
+        const nB = 2 + Math.floor(rng() * 2);
+        const hB = rr(rng, 0.5, 1.6);
+        for (let i = 0; i < nB; i++) {
+          const t = (i + 0.5) / nB;
+          const pos = alongX ? Q.z0 + 4 + t * (Q.d - 8) : Q.x0 + 4 + t * (Q.w - 8);
+          const c0 = alongX ? Q.cx : Q.cz;
+          if (alongX) b.box(c0 - lenB / 2, 0, pos - 0.4, c0 + lenB / 2, hB, pos + 0.4, { c: tn(tint, rng, 0.06), st: 0 });
+          else b.box(pos - 0.4, 0, c0 - lenB / 2, pos + 0.4, hB, c0 + lenB / 2, { c: tn(tint, rng, 0.06), st: 0 });
+        }
+        const sp = 5.4;
+        const nx = Math.max(1, Math.floor((Q.w - 4) / sp)), nz = Math.max(1, Math.floor((Q.d - 4) / sp));
+        for (let i = 0; i < nx; i++) for (let j = 0; j < nz; j++) {
+          if (rng() < 0.3) continue;
+          const px = Q.x0 + 2 + sp * (i + 0.5) + (Q.w - 4 - nx * sp) / 2 + (rng() - 0.5) * 0.8, pz = Q.z0 + 2 + sp * (j + 0.5) + (Q.d - 4 - nz * sp) / 2 + (rng() - 0.5) * 0.8;
+          tree(b, px, pz, rr(rng, 0.9, 1.5), rng);
         }
         break;
       }
@@ -756,33 +926,46 @@ export class World {
   // ----------------------------------------------------------------- calles: coches y farolas
   private genRoads(b: Builder, rng: Rng) {
     const carCols: RGB[] = [[0.35, 0.12, 0.1], [0.55, 0.5, 0.4], [0.25, 0.3, 0.36], [0.2, 0.2, 0.2], [0.5, 0.36, 0.14], [0.6, 0.6, 0.6]];
+    const CHASSIS: RGB = [0.07, 0.07, 0.08];
     for (const axisZ of [true, false]) {
       for (let li = 0; li <= BLOCKS; li++) {
         const c = lineC(li), hw = hwOf(li);
         const viaduct = (axisZ && li === 16) || (!axisZ && li === 8);
         for (let k = 0; k < BLOCKS; k++) {
           const t0 = lineC(k) + hwOf(k) + 3, t1 = lineC(k + 1) - hwOf(k + 1) - 3;
-          const nCars = Math.floor(rng() * 3.2);
-          for (let n = 0; n < nCars; n++) {
-            const lat = (rng() < 0.5 ? -1 : 1) * rr(rng, 3.2, hw - 2.4);
+          // coches aparcados en fila junto al bordillo, todos en el sentido de la calle y con separación fija; solo entra el que cabe libre
+          for (const side of [-1, 1]) {
+            if (rng() < 0.45) continue;
+            const lat = side * (hw - 2.3);
             if (viaduct && Math.abs(lat) < 8.5) continue;
-            const t = rr(rng, t0 + 4, t1 - 4);
-            const truck = rng() < 0.15;
-            const L = truck ? 10 : 4.6, W = truck ? 2.6 : 1.9, Hh = truck ? 3.2 : 0.8;
-            const col = tn(pick(carCols, rng), rng, 0.1);
-            const px = axisZ ? c + lat : t, pz = axisZ ? t : c + lat;
-            const bw = axisZ ? W : L, bd = axisZ ? L : W;
-            b.cbx(px, pz, bw, bd, 0.3, 0.3 + Hh + (truck ? 0 : 0.0), { c: col, st: 5 });
-            if (!truck) b.cbx(px, pz, axisZ ? 1.6 : 2.4, axisZ ? 2.4 : 1.6, 1.1, 1.65, { c: [col[0] * 0.5, col[1] * 0.5, col[2] * 0.5], st: 0 });
+            let t = t0 + 5 + rng() * 10;
+            const n = Math.floor(rng() * 3.2);
+            for (let q = 0; q < n && t < t1 - 8; q++) {
+              const truck = rng() < 0.15;
+              const L = truck ? 10 : 4.6, W = truck ? 2.6 : 1.9, Hh = truck ? 3.2 : 0.8;
+              const tc = t + L / 2;
+              const col = tn(pick(carCols, rng), rng, 0.1);
+              const px = axisZ ? c + lat : tc, pz = axisZ ? tc : c + lat;
+              const bw = axisZ ? W : L, bd = axisZ ? L : W;
+              t += L + 2.5 + rng() * 5;
+              if (!b.free(px - bw / 2 - 0.5, 0, pz - bd / 2 - 0.5, px + bw / 2 + 0.5, 0.3 + Hh, pz + bd / 2 + 0.5)) continue;
+              b.cbx(px, pz, bw * 0.84, bd * 0.84, 0, 0.3, { c: CHASSIS, st: 0 }); // bajos / ruedas: el coche apoya en el suelo
+              b.cbx(px, pz, bw, bd, 0.3, 0.3 + Hh, { c: col, st: 5 });
+              if (!truck) b.cbx(px, pz, axisZ ? 1.6 : 2.4, axisZ ? 2.4 : 1.6, 1.1, 1.65, { c: [col[0] * 0.5, col[1] * 0.5, col[2] * 0.5], st: 0 });
+            }
           }
           // farolas
           for (let t = t0 + 6 + ((k * 7 + li * 3) % 5) * 5; t < t1 - 4; t += 48) {
             for (const s of [-1, 1]) {
               const lat = s * (hw + 1.4);
               const px = axisZ ? c + lat : t, pz = axisZ ? t : c + lat;
-              b.cbx(px, pz, 0.28, 0.28, 0, 9, { c: [0.22, 0.22, 0.24], col: false, pc: true });
               const hx = axisZ ? px - s * 0.9 : px, hz = axisZ ? pz : pz - s * 0.9;
-              b.cbx(hx, hz, axisZ ? 1.9 : 0.55, axisZ ? 0.55 : 1.9, 8.9, 9.15, { em: true, pc: true, c: [3.4, 2.0, 0.85] });
+              if (!b.free(Math.min(px, hx) - 1.2, 0, Math.min(pz, hz) - 1.2, Math.max(px, hx) + 1.2, 9.15, Math.max(pz, hz) + 1.2)) continue;
+              b.cbx(px, pz, 0.28, 0.28, 0, 9, { c: [0.22, 0.22, 0.24], col: false, pc: true });
+              // luminaria: el brazo sale del poste (en contacto con él) y la lámpara cuelga de su extremo
+              const hl = axisZ ? 1.9 : 0.55, hd = axisZ ? 0.55 : 1.9;
+              const cxL = axisZ ? px - s * (0.14 + hl / 2) : px, czL = axisZ ? pz : pz - s * (0.14 + hd / 2);
+              b.cbx(cxL, czL, hl, hd, 8.9, 9.15, { em: true, pc: true, c: [3.4, 2.0, 0.85] });
             }
           }
         }
@@ -815,7 +998,8 @@ export class World {
         // pilares
         slab(-2, 2, tm - 1.5, tm + 1.5, 0, v.y - 1.6, [0.55, 0.55, 0.57]);
         // luz rítmica bajo el borde
-        slab(-0.2, 0.2, tm - 6, tm + 6, v.y - 1.75, v.y - 1.6, [0.3, 1.8, 2.4], 0);
+        slab(-0.2, 0.2, tm - 6, tm - 1.5, v.y - 1.75, v.y - 1.6, [0.3, 1.8, 2.4], 0);
+        slab(-0.2, 0.2, tm + 1.5, tm + 6, v.y - 1.75, v.y - 1.6, [0.3, 1.8, 2.4], 0);
         if (flightHere) {
           const n = Math.round(v.y / 0.5);
           const dir = s % 2 === 0 ? 1 : -1;
@@ -826,7 +1010,7 @@ export class World {
       }
       // marcas emisivas a lo largo del borde
       for (let t = -MAP_HALF; t < MAP_HALF; t += 12) {
-        const a = v.axisX ? [t, c - 5.9] : [c - 5.9, t];
+        const a = v.axisX ? [t, c - 5.35] : [c - 5.35, t]; // sobre la cubierta, junto al parapeto (no dentro de él)
         b.box(a[0], v.y, a[1], a[0] + (v.axisX ? 2 : 0.15), v.y + 0.15, a[1] + (v.axisX ? 0.15 : 2), { em: true, c: [3, 1.8, 0.6] });
       }
     }
@@ -939,73 +1123,6 @@ export class World {
   /** Mallas "solo sombra" con las caras COMPLETAS de las torres con agujero: el agujero no debe dejar pasar el sol en el mapa de sombras. */
   private signShadow: THREE.Mesh | null = null;
 
-  // ----------------------------------------------------------------- detalle cercano (instanciado, sin colisión)
-  private genDetail(b: Builder) {
-    const cb = b.cb, n = cb.length / 6;
-    const H = (i: number, k: number) => hash2(i, k, 9091);
-    const GREY: RGB = [0.62, 0.64, 0.66], DARK: RGB = [0.2, 0.21, 0.23], RUST: RGB = [0.55, 0.28, 0.16], WHITE: RGB = [0.85, 0.85, 0.82];
-    const D = { det: true, pc: true } as const;
-    const T0 = { det: true, pc: false } as const; // piezas finas (chapa superior del aire acondicionado, travesaños de antena): decoración sin colisión propia
-    for (let i = 0; i < n; i++) {
-      const o = i * 6;
-      const x0 = cb[o], y0 = cb[o + 1], z0 = cb[o + 2], x1 = cb[o + 3], y1 = cb[o + 4], z1 = cb[o + 5];
-      const sx = x1 - x0, sz = z1 - z0, sy = y1 - y0, top = y1;
-      if (y0 > 0.5 || top < 7 || sx < 5 || sz < 5) continue;
-      if (sx >= 6 && sz >= 6) {
-        if (H(i, 0) < 0.6) {
-          const k = 1 + ((H(i, 1) * 3) | 0);
-          for (let j = 0; j < k; j++) {
-            const px = x0 + 1.2 + (sx - 4.4) * H(i, 2 + j), pz = z0 + 1.2 + (sz - 3.6) * H(i, 6 + j), hh = 0.9 + 0.7 * H(i, 10 + j);
-            b.box(px, top, pz, px + 2.0, top + hh, pz + 1.2, { c: GREY, ...D });
-            b.box(px + 0.35, top + hh, pz + 0.2, px + 1.65, top + hh + 0.08, pz + 1.0, { c: DARK, ...T0 });
-          }
-        }
-        if (H(i, 14) < 0.3) {
-          const pz = z0 + 0.8 + (sz - 1.6) * H(i, 15);
-          b.box(x0 + 0.8, top + 0.5, pz, x1 - 0.8, top + 0.7, pz + 0.2, { c: RUST, ...D });
-          for (let x = x0 + 1; x < x1 - 1; x += 4.5) b.box(x, top, pz, x + 0.15, top + 0.5, pz + 0.2, { c: DARK, ...D });
-        }
-        if (H(i, 16) < 0.2) {
-          const px = x0 + 1 + (sx - 2) * H(i, 17), pz = z0 + 1 + (sz - 2) * H(i, 18), hg = 6 + 10 * H(i, 19);
-          b.box(px, top, pz, px + 0.14, top + hg, pz + 0.14, { c: DARK, ...D });
-          for (let k = 1; k <= 3; k++) b.box(px - 0.7, top + hg * (0.3 + 0.2 * k), pz + 0.04, px + 0.84, top + hg * (0.3 + 0.2 * k) + 0.05, pz + 0.1, { c: DARK, ...T0 });
-          b.box(px - 0.03, top + hg, pz - 0.03, px + 0.17, top + hg + 0.2, pz + 0.17, { em: true, pc: true, c: [5, 0.2, 0.1] });
-        }
-        if (H(i, 21) < 0.12 && sx > 9 && sz > 9) {
-          const px = x0 + 2 + (sx - 6) * H(i, 22), pz = z0 + 2 + (sz - 6) * H(i, 23);
-          for (const [lx, lz] of [[0, 0], [2.4, 0], [0, 2.4], [2.4, 2.4]]) b.box(px + lx, top, pz + lz, px + lx + 0.2, top + 1.4, pz + lz + 0.2, { c: DARK, ...D });
-          b.box(px - 0.1, top + 1.4, pz - 0.1, px + 2.7, top + 3.7, pz + 2.7, { c: RUST, ...D });
-        }
-        if (H(i, 24) < 0.18) {
-          const rh = 1.05, t = 0.06;
-          for (const hy of [rh, rh * 0.5]) {
-            b.box(x0, top + hy, z0, x1, top + hy + t, z0 + t, { c: DARK, ...D });
-            b.box(x0, top + hy, z1 - t, x1, top + hy + t, z1, { c: DARK, ...D });
-            b.box(x0, top + hy, z0, x0 + t, top + hy + t, z1, { c: DARK, ...D });
-            b.box(x1 - t, top + hy, z0, x1, top + hy + t, z1, { c: DARK, ...D });
-          }
-          for (const [px, pz] of [[x0, z0], [x1 - t, z0], [x0, z1 - t], [x1 - t, z1 - t]]) b.box(px, top, pz, px + t, top + rh, pz + t, { c: DARK, ...D });
-        }
-      }
-      if (sy > 10 && H(i, 25) < 0.5) {
-        const nU = 2 + ((H(i, 26) * 5) | 0);
-        for (let j = 0; j < nU; j++) {
-          const face = (H(i, 27 + j) * 4) | 0, t = H(i, 40 + j);
-          const yy = 3.6 * (1 + ((H(i, 50 + j) * Math.max(1, sy / 3.6 - 3)) | 0)) + 0.55;
-          const px = x0 + 1 + (sx - 3) * t, pz = z0 + 1 + (sz - 3) * t;
-          if (face === 0) b.box(px, yy, z1, px + 1.0, yy + 0.65, z1 + 0.45, { c: WHITE, ...D });
-          else if (face === 1) b.box(px, yy, z0 - 0.45, px + 1.0, yy + 0.65, z0, { c: WHITE, ...D });
-          else if (face === 2) b.box(x1, yy, pz, x1 + 0.45, yy + 0.65, pz + 1.0, { c: WHITE, ...D });
-          else b.box(x0 - 0.45, yy, pz, x0, yy + 0.65, pz + 1.0, { c: WHITE, ...D });
-        }
-      }
-      if (sy > 8 && H(i, 60) < 0.35) {
-        const t = 0.5 + (sz - 1) * H(i, 61);
-        b.box(x1, 0.3, z0 + t, x1 + 0.2, top - 0.5, z0 + t + 0.2, { c: DARK, ...D });
-      }
-    }
-  }
-
   // ----------------------------------------------------------------- postes, farolas y cableado
   private genUtilities(b: Builder) {
     const POLE: RGB = [0.2, 0.21, 0.22];
@@ -1018,6 +1135,8 @@ export class World {
         const nl = Math.round((s + MAP_HALF) / PITCH);
         if (nl < 0 || nl > BLOCKS || Math.abs(s - lineC(nl)) < hwOf(nl) + 5.5) { pv = null; continue; }
         const px = ax === 0 ? off : s, pz = ax === 0 ? s : off;
+        // el poste solo se coloca si el hueco (con holgura de 2 m) está libre: no se apoya en escaleras, coches ni farolas; si falta uno, no hay cable hacia él
+        if (!b.free(px - 2.2, 0, pz - 2.2, px + 2.2, top, pz + 2.2)) { pv = null; continue; }
         b.box(px - 0.14, 0, pz - 0.14, px + 0.14, top, pz + 0.14, { c: POLE, det: true, pc: true });
         // travesaño con dos puntos de anclaje de cable
         if (ax === 0) b.box(px - 0.55, top - 0.45, pz - 0.05, px + 0.55, top - 0.38, pz + 0.05, { c: POLE, det: true, pc: true });
@@ -1074,19 +1193,13 @@ export class World {
       const hx = ext || o.sx / 2, hz = ext || o.sz / 2;
       return Math.abs(o.x) + hx <= E && Math.abs(o.z) + hz <= E;
     };
-    const inVol = (o: Inst) => {
-      for (const v of this.signVols) {
-        if (o.x + o.sx / 2 > v[0] && o.x - o.sx / 2 < v[3] && o.y + o.sy / 2 > v[1] && o.y - o.sy / 2 < v[4] && o.z + o.sz / 2 > v[2] && o.z - o.sz / 2 < v[5]) return true;
-      }
-      return false;
-    };
     const filt = (m: Map<number, Inst[]>, k: "solid" | "emis" | "foli" | "det", test: (o: Inst) => boolean) => {
       m.forEach((l, key) => { const n = l.filter(test); r[k] += l.length - n.length; m.set(key, n); });
     };
     filt(b.solid, "solid", (o) => inBox(o));
     filt(b.emis, "emis", (o) => inBox(o));
     filt(b.foli, "foli", (o) => inBox(o, Math.max(o.sx, o.sz))); // icosaedro escalado: el radio es la escala
-    filt(b.det, "det", (o) => inBox(o) && !inVol(o));
+    filt(b.det, "det", (o) => inBox(o));
     const boxes = (a: number[], k: "colliders") => {
       const out: number[] = [];
       for (let i = 0; i < a.length; i += 6) {

@@ -1,29 +1,12 @@
 // Motor de audio 100% procedural (WebAudio). Sin archivos: música generativa por stems + ambiente + efectos.
 // Rendimiento: voces en POOLS persistentes (osciladores/fuentes de ruido que nunca se destruyen; cada evento solo
 // automatiza filtro y ganancia), parámetros continuos a 5–20 Hz con constantes de tiempo, limitador final.
+import { Music, type MusicState } from "./music";
+
 const mtof = (m: number) => 440 * Math.pow(2, (m - 69) / 12);
 const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
 const rnd = Math.random;
 
-const CHORDS = [
-  [45, 52, 55, 59, 60], // 0 Am9
-  [41, 48, 52, 57, 59], // 1 Fmaj7#11
-  [48, 55, 59, 62, 64], // 2 Cmaj9
-  [43, 50, 57, 59, 64], // 3 G6/9
-  [50, 57, 60, 64, 65], // 4 Dm9
-  [40, 47, 50, 55, 59], // 5 Em7
-];
-const ROOTS = [33, 29, 36, 31, 26, 28];
-/** Progresión por ambiente (Atardecer, Mediodía brumoso, Noche, Amanecer): la misma paleta triste, con distinta luz. Cambia solo al terminar cada compás de 4. */
-const SETS: number[][] = [[0, 1, 2, 3], [2, 0, 1, 3], [0, 4, 1, 5], [1, 3, 0, 2]];
-/** Brillo, densidad de campanas y eco por ambiente. */
-const MOOD = [
-  { bright: 0.6, bells: 1.0, echo: 0.46, sub: 1.0 },
-  { bright: 0.85, bells: 0.8, echo: 0.4, sub: 0.8 },
-  { bright: 0.25, bells: 0.7, echo: 0.58, sub: 1.25 },
-  { bright: 0.5, bells: 0.9, echo: 0.5, sub: 0.9 },
-];
-const PENTA = [69, 72, 74, 76, 79, 81, 84, 86, 88];
 const TOWERS: [number, number][] = [[-1750, 900], [1700, -1350], [300, 2050], [-1200, -1850]];
 
 export interface AudioState {
@@ -52,18 +35,7 @@ export class GameAudio {
   private revSendSfx: GainNode;
   private noiseBuf: AudioBuffer;
   private delayIn: GainNode;
-  private padFilter: BiquadFilterNode;
-  private droneFilter: BiquadFilterNode;
-  private droneA: OscillatorNode;
-  private droneB: OscillatorNode;
-  private droneSub: OscillatorNode;
-  private tensionG: GainNode;
-  private airG: GainNode;
-  private airF: BiquadFilterNode;
-  private hiOsc: OscillatorNode[] = [];
   private fbG: GainNode;
-  private subG: GainNode;
-  private tensionF: BiquadFilterNode;
   private windGain: GainNode;
   private windFilter: BiquadFilterNode;
   private windPan: PannerNode;
@@ -80,28 +52,22 @@ export class GameAudio {
   private tPoolS: TVoice[] = [];
   private tPoolM: TVoice[] = [];
   private beat = 60 / 62;
-  private stepDur = 60 / 62 / 4;
-  private nextT = 0;
-  private step = 0;
+  private music: Music;
+  private side = 0;
+  private mstate: MusicState = { intensity: 0, alt: 0, open: 0.6, calm: 0, glow: 0, found: 0, night: 0, env: 0 };
+  private pingAt = 0;
   private intensity = 0;
   private open = 0.6;
   private canyon = 0.2;
   private danger = 0;
   private night = 0;
-  private envIdx = 0;
-  private bright = 0.6;
-  private bellK = 1;
   private calm = 0;
   private glow = 0;     // resplandor tras descubrir un mirador (decae en ~40 s)
   private found = 0;
   private near = 0;
   private alt = 0;       // altura suavizada (0 calle … 1 muy alto)
-  private arpI = 0;
-  private hasTarget = false;
   private pingEvery = 32;
-  private side = 0;
   private slow = 0;
-  private evT = 0;
   private vol = 0.9;
   muted = false;
   ready = false;
@@ -150,55 +116,14 @@ export class GameAudio {
 
     // eco de campanas
     const dl = c.createDelay(2); dl.delayTime.value = this.beat * 0.75;
-    const fb = this.fbG = c.createGain(); fb.gain.value = 0.46;
+    const fb = this.fbG = c.createGain(); fb.gain.value = 0.4;
     const dlf = c.createBiquadFilter(); dlf.type = "lowpass"; dlf.frequency.value = 2600;
     this.delayIn = c.createGain(); this.delayIn.gain.value = 1;
     this.delayIn.connect(dl); dl.connect(dlf); dlf.connect(fb); fb.connect(dl);
     const dOut = c.createGain(); dOut.gain.value = 0.6; dlf.connect(dOut); dOut.connect(this.musicBus);
 
-    // stem: dron
-    this.droneFilter = c.createBiquadFilter(); this.droneFilter.type = "lowpass"; this.droneFilter.frequency.value = 180; this.droneFilter.Q.value = 2;
-    const dg = c.createGain(); dg.gain.value = 0.2;
-    this.droneA = c.createOscillator(); this.droneA.type = "sawtooth"; this.droneA.frequency.value = 55;
-    this.droneB = c.createOscillator(); this.droneB.type = "sawtooth"; this.droneB.frequency.value = 55.25;
-    this.droneSub = c.createOscillator(); this.droneSub.type = "sine"; this.droneSub.frequency.value = 27.5;
-    const subG = this.subG = c.createGain(); subG.gain.value = 1.6;
-    this.droneA.connect(this.droneFilter); this.droneB.connect(this.droneFilter);
-    this.droneFilter.connect(dg); this.droneSub.connect(subG); subG.connect(dg);
-    dg.connect(this.musicBus);
-    const lfo = c.createOscillator(); lfo.frequency.value = 0.045;
-    const lfoG = c.createGain(); lfoG.gain.value = 70;
-    lfo.connect(lfoG); lfoG.connect(this.droneFilter.frequency);
-    this.droneA.start(); this.droneB.start(); this.droneSub.start(); lfo.start();
-
-    // stem: tensión (segunda menor disonante) — solo suena en caídas/peligro
-    this.tensionF = c.createBiquadFilter(); this.tensionF.type = "lowpass"; this.tensionF.frequency.value = 500;
-    this.tensionG = c.createGain(); this.tensionG.gain.value = 0;
-    for (const [f, d] of [[110, 0], [116.5, 7]] as [number, number][]) {
-      const o = c.createOscillator(); o.type = "sawtooth"; o.frequency.value = f; o.detune.value = d;
-      o.connect(this.tensionF); o.start();
-    }
-    this.tensionF.connect(this.tensionG); this.tensionG.connect(this.musicBus);
-
-    // stem: pad
-    this.padFilter = c.createBiquadFilter(); this.padFilter.type = "lowpass"; this.padFilter.frequency.value = 900; this.padFilter.Q.value = 0.6;
-    const padG = c.createGain(); padG.gain.value = 0.9;
-    this.padFilter.connect(padG); padG.connect(this.musicBus);
-    const lfo2 = c.createOscillator(); lfo2.frequency.value = 0.07;
-    const lfo2G = c.createGain(); lfo2G.gain.value = 260;
-    lfo2.connect(lfo2G); lfo2G.connect(this.padFilter.frequency); lfo2.start();
-
-    // stem: aire (altura y contemplación): acorde agudo en triángulos muy suaves + quinta pura; persistente, solo se automatiza su ganancia
-    this.airF = c.createBiquadFilter(); this.airF.type = "highpass"; this.airF.frequency.value = 700;
-    this.airG = c.createGain(); this.airG.gain.value = 0;
-    this.airF.connect(this.airG); this.airG.connect(this.musicBus); this.airG.connect(this.delayIn);
-    for (const [m, det] of [[81, -4], [88, 5], [93, -2]] as [number, number][]) {
-      const o = c.createOscillator(); o.type = m === 88 ? "sine" : "triangle"; o.frequency.value = mtof(m); o.detune.value = det;
-      const g = c.createGain(); g.gain.value = m === 93 ? 0.35 : 0.7;
-      o.connect(g); g.connect(this.airF); o.start(); this.hiOsc.push(o);
-    }
-    const alfo = c.createOscillator(); alfo.frequency.value = 0.09;
-    const alg = c.createGain(); alg.gain.value = 0.35; alfo.connect(alg); alg.connect(this.airG.gain); alfo.start();
+    // música generativa (colchón, melodía, aire y voz grave): ver music.ts
+    this.music = new Music(c, this.musicBus, this.delayIn);
 
     // viento espacial (HRTF): su posición se coloca contra la dirección de avance → "viento de cara"
     this.windFilter = c.createBiquadFilter(); this.windFilter.type = "bandpass"; this.windFilter.frequency.value = 500; this.windFilter.Q.value = 0.5;
@@ -255,7 +180,6 @@ export class GameAudio {
     this.panner.refDistance = 70; this.panner.rolloffFactor = 0.9; this.panner.maxDistance = 4000;
     this.panner.connect(this.sfxBus);
 
-    this.nextT = c.currentTime + 0.2;
     c.resume();
     this.ready = true;
   }
@@ -447,11 +371,11 @@ export class GameAudio {
     const notes = [57, 64, 69, 72, 76, 81, 84, 88];
     notes.forEach((n, i) => {
       const tt = t + i * 0.13;
-      this.tone(tt, "sine", mtof(n), mtof(n), 3.8, 0.16, 0.02, true);
-      this.tone(tt, "triangle", mtof(n + 12), mtof(n + 12), 2.6, 0.04, 0.02, true);
+      this.tone(tt, "sine", mtof(n), mtof(n), 3.8, 0.09, 0.03, true);
+      this.tone(tt, "triangle", mtof(n + 12), mtof(n + 12), 2.6, 0.02, 0.03, true);
     });
-    this.tone(t, "sine", 55, 41, 2.5, 0.5);
-    this.noise(t, 2.2, "bandpass", 500, 3500, 0.6, 0.1, 0.9);
+    this.tone(t, "sine", 55, 41, 2.5, 0.2);
+    this.noise(t, 2.2, "bandpass", 500, 3500, 0.6, 0.04, 0.9);
     this.duck(0.35, 1.2);
   }
   click() {
@@ -460,11 +384,6 @@ export class GameAudio {
   }
 
   // ------------------------------------------------------------------ eventos ambientales raros
-  private creak() {
-    const t = this.ctx.currentTime + 0.02, f = 180 + rnd() * 420, pan = (rnd() - 0.5) * 1.4;
-    this.tone(t, "sawtooth", f, f * (0.7 + rnd() * 0.6), 0.5 + rnd() * 0.6, 0.012 + rnd() * 0.01, 0.12, false, pan);
-    this.noise(t, 0.6, "bandpass", f * 3, f * 2.2, 9, 0.02, 0.1, false, pan);
-  }
   private chirp() {
     const t = this.ctx.currentTime + 0.02, base = 2600 + rnd() * 1800, pan = (rnd() - 0.5) * 1.6, n = 2 + ((rnd() * 4) | 0);
     for (let i = 0; i < n; i++) this.tone(t + i * 0.11, "sine", base * (1 + rnd() * 0.25), base * (0.7 + rnd() * 0.5), 0.07, 0.018, 0.005, false, pan);
@@ -473,112 +392,6 @@ export class GameAudio {
     const t = this.ctx.currentTime + 0.01, pan = (rnd() - 0.5) * 1.2;
     for (let i = 0; i < 4; i++) this.noise(t + i * (0.012 + rnd() * 0.02), 0.012, "highpass", 3800, 3800, 0.8, 0.03 + rnd() * 0.03, 0.001, false, pan);
   }
-  private horn() {
-    const c = this.ctx, t = c.currentTime + 0.05;
-    const o = c.createOscillator(); o.type = "sawtooth"; o.frequency.value = 330 + rnd() * 60;
-    const o2 = c.createOscillator(); o2.type = "sawtooth"; o2.frequency.value = o.frequency.value * 1.26;
-    const f = c.createBiquadFilter(); f.type = "lowpass"; f.frequency.value = 520;
-    const g = c.createGain(); g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.05, t + 0.06); g.gain.setValueAtTime(0.05, t + 0.5 + rnd() * 0.4); g.gain.exponentialRampToValueAtTime(0.0001, t + 1.1);
-    const p = c.createPanner(); p.panningModel = "HRTF"; p.distanceModel = "inverse"; p.refDistance = 90; p.rolloffFactor = 1.4;
-    const a = rnd() * 6.28, d = 350 + rnd() * 500, L = c.listener;
-    p.positionX.value = (L.positionX?.value ?? 0) + Math.cos(a) * d; p.positionY.value = 4; p.positionZ.value = (L.positionZ?.value ?? 0) + Math.sin(a) * d;
-    o.connect(f); o2.connect(f); f.connect(g); g.connect(p); p.connect(this.ambBus);
-    o.start(t); o2.start(t); o.stop(t + 1.2); o2.stop(t + 1.2);
-  }
-
-  // ------------------------------------------------------------------ música
-  private playChord(idx: number, t: number) {
-    const c = this.ctx;
-    const len = 64 * this.stepDur;
-    for (const m of CHORDS[idx]) {
-      for (const [type, det, gv] of [["sawtooth", -7, 0.016], ["triangle", 6, 0.05], ["sawtooth", 8, 0.014]] as [OscillatorType, number, number][]) {
-        const o = c.createOscillator(); o.type = type; o.frequency.value = mtof(m); o.detune.value = det;
-        const g = c.createGain();
-        g.gain.setValueAtTime(0.0001, t);
-        g.gain.linearRampToValueAtTime(gv, t + 4.5);
-        g.gain.setValueAtTime(gv, t + len - 0.2);
-        g.gain.linearRampToValueAtTime(0.0001, t + len + 5.5);
-        o.connect(g); g.connect(this.padFilter);
-        o.start(t); o.stop(t + len + 5.6);
-      }
-    }
-    const ch = CHORDS[idx];
-    [ch[2] + 24, ch[3] + 24, ch[4] + 24].forEach((m, i) => this.hiOsc[i].frequency.setTargetAtTime(mtof(m), t, 2.0));
-    const r = mtof(ROOTS[idx]);
-    this.droneA.frequency.setTargetAtTime(r, t, 1.6);
-    this.droneB.frequency.setTargetAtTime(r * 1.0045, t, 1.6);
-    this.droneSub.frequency.setTargetAtTime(r / 2, t, 1.6);
-  }
-
-  private bell(t: number, chordIdx: number, vel: number) {
-    const c = this.ctx;
-    const chord = CHORDS[chordIdx];
-    const hi = Math.min(4, Math.floor((this.alt * 0.55 + this.found * 0.3 + this.glow * 0.4) * 5)); // más agudo con la altura y los miradores hallados
-    const m = rnd() < 0.55 ? chord[Math.floor(rnd() * chord.length)] + 12 * (1 + Math.floor(rnd() * 2)) : PENTA[Math.min(PENTA.length - 1, Math.floor(rnd() * (PENTA.length - 4)) + hi)];
-    const f = mtof(m);
-    const o = c.createOscillator(); o.type = "sine"; o.frequency.value = f;
-    const o2 = c.createOscillator(); o2.type = "sine"; o2.frequency.value = f * 2.76;
-    const g = c.createGain();
-    g.gain.setValueAtTime(0.0001, t);
-    g.gain.exponentialRampToValueAtTime(0.1 * vel, t + 0.006);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + 3.2 + 1.5 * this.night + 1.2 * this.glow);
-    const g2 = c.createGain(); g2.gain.value = 0.18;
-    o.connect(g); o2.connect(g2); g2.connect(g);
-    g.connect(this.musicBus); g.connect(this.delayIn);
-    o.start(t); o2.start(t); o.stop(t + 5.2); o2.stop(t + 5.2);
-  }
-
-  /** Latido suave (sinusoidal, sin ataque seco): da pulso al movimiento sin volverse percusión. */
-  private pulse(t: number, vel: number) {
-    this.tone(t, "sine", 78, 44, 0.42, 0.3 * vel, 0.012, true);
-  }
-  private bassPulse(t: number, idx: number, vel: number) {
-    const f = mtof(ROOTS[idx]);
-    this.tone(t, "triangle", f * 2, f * 2, 0.5, 0.15 * vel, 0.03, true);
-  }
-  /** Nota pulsada muy suave de la armonía vigente; con la velocidad aparecen más, nunca un patrón fijo. */
-  private pluck(t: number, idx: number, vel: number) {
-    const ch = CHORDS[idx], m = ch[this.arpI++ % ch.length] + 12 * (1 + (this.arpI % 3 === 0 ? 1 : 0));
-    const f = mtof(m), v = this.tPoolM.length ? vel : 0;
-    this.tone(t, "triangle", f, f, 1.3, 0.05 * v, 0.012, true, (rnd() - 0.5) * 0.5);
-    this.tone(t, "sine", f * 2, f * 2, 0.7, 0.012 * v, 0.008, true);
-  }
-  private clank(t: number) {
-    const f = 700 + rnd() * 1800;
-    this.noise(t, 1.2, "bandpass", f, f * 0.9, 14, 0.28, 0.002, true);
-    this.tone(t, "sine", f * 0.5, f * 0.5, 0.9, 0.025, 0.002, true);
-  }
-
-  private scheduleStep(step: number, t: number) {
-    const inBar = step % 16;
-    const bar = Math.floor(step / 16);
-    const ci = SETS[this.envIdx][Math.floor(bar / 4) % 4];
-    if (step % 64 === 0) this.playChord(ci, t);
-    const I = this.intensity, O = this.open, calm = this.calm;
-    // velocidad → pulso suave, bajo y notas pulsadas (todo muy por debajo de una música de acción; en reposo desaparece)
-    if (I > 0.25 && (inBar === 0 || inBar === 8)) this.pulse(t, 0.35 + I * 0.5);
-    if (I > 0.62 && inBar === 12) this.pulse(t, 0.3 * I);
-    if (I > 0.4 && inBar % 4 === 2) this.bassPulse(t, ci, I);
-    if (I > 0.45 && inBar % 2 === 0 && rnd() < 0.35 + 0.5 * I) this.pluck(t, ci, 0.5 + 0.5 * I);
-    if (this.danger > 0.3 && inBar % 4 === 0) { this.pulse(t, 0.9 * this.danger); this.pulse(t + this.stepDur * 0.8, 0.5 * this.danger); } // latido de peligro
-    // campanas: más con altura, calma, mirador cercano/hallado y de noche más espaciadas pero largas
-    const dens = (0.05 + 0.26 * O + 0.1 * I + 0.12 * calm * O + 0.1 * this.glow + 0.05 * this.near) * this.bellK;
-    if (inBar % 2 === 0 && rnd() < dens) this.bell(t, ci, 0.55 + 0.45 * O);
-    if (inBar === 12 && rnd() < 0.07) this.clank(t);
-    if (this.hasTarget && inBar === 0 && step % this.pingEvery === 0) {
-      const c = this.ctx;
-      for (const [m, dt] of [[81, 0], [88, 0.18]] as [number, number][]) {
-        const o = c.createOscillator(); o.type = "sine"; o.frequency.value = mtof(m);
-        const g = c.createGain();
-        g.gain.setValueAtTime(0.0001, t + dt);
-        g.gain.exponentialRampToValueAtTime(0.55, t + dt + 0.01);
-        g.gain.exponentialRampToValueAtTime(0.0001, t + dt + 1.8);
-        o.connect(g); g.connect(this.panner);
-        o.start(t + dt); o.stop(t + dt + 1.9);
-      }
-    }
-  }
-
   // ------------------------------------------------------------------ actualización (llamada a ~20 Hz por el motor)
   update(dt: number, s: AudioState) {
     if (!this.ready) return;
@@ -591,11 +404,9 @@ export class GameAudio {
     this.danger += (s.danger - this.danger) * k(0.5);
     this.canyon += (s.canyon - this.canyon) * k(0.6);
     this.night = s.night;
-    const md = MOOD[s.env] ?? MOOD[0];
-    this.envIdx = s.env; this.found = s.found;
+    this.found = s.found;
     this.near += (s.near - this.near) * k(3);
     this.alt += (clamp((s.height - 12) / 110, 0, 1) - this.alt) * k(2.5);
-    this.bright += (md.bright - this.bright) * k(4); this.bellK += (md.bells - this.bellK) * k(4);
     const still = s.onGround && s.speed < 0.7 ? 1 : 0;
     this.calm += (still - this.calm) * k(still ? 4 : 1.2); // contemplación: crece despacio en reposo y se rompe rápido al moverte
     this.glow = Math.max(0, this.glow - dt / 40);
@@ -630,14 +441,7 @@ export class GameAudio {
     this.slow += dt;
     if (this.slow > 0.2) {
       this.slow = 0;
-      const br = 0.55 + 0.9 * this.bright;
-      this.padFilter.frequency.setTargetAtTime((500 + 3800 * clamp(this.open, 0, 1) + 500 * this.intensity) * br, now, 0.8);
-      this.droneFilter.frequency.setTargetAtTime((120 + 300 * this.intensity + 300 * this.danger) * (0.8 + 0.4 * this.bright) * (1 - 0.35 * this.alt), now, 0.6);
-      this.airG.gain.setTargetAtTime(clamp(0.012 * (this.alt * 1.1 + 0.6 * this.calm * this.alt + 0.5 * this.glow + 0.4 * this.found * this.alt) * (0.6 + this.bright), 0, 0.03), now, 1.5);
-      this.fbG.gain.setTargetAtTime(MOOD[this.envIdx]?.echo ?? 0.46, now, 2.0);
-      this.subG.gain.setTargetAtTime(1.6 * (MOOD[this.envIdx]?.sub ?? 1) * (1 - 0.4 * this.alt), now, 2.0);
-      this.tensionG.gain.setTargetAtTime(this.danger * 0.05, now, 0.3);
-      this.tensionF.frequency.setTargetAtTime(300 + 900 * this.danger, now, 0.3);
+      this.fbG.gain.setTargetAtTime(0.3 + 0.12 * this.alt + 0.06 * this.night, now, 2.0); // más eco con la altura y de noche
       this.revSendMusic.gain.setTargetAtTime(0.4 + 0.5 * this.open + 0.12 * this.night + 0.15 * this.calm, now, 1.0);
       this.revSendSfx.gain.setTargetAtTime(0.08 + 0.16 * openSp + 0.14 * this.canyon, now, 0.5);
       this.revOpen.gain.setTargetAtTime(0.25 + 0.7 * openSp, now, 0.6);
@@ -648,25 +452,28 @@ export class GameAudio {
       this.humG.gain.setTargetAtTime(0.004 + 0.016 * this.canyon + 0.004 * (1 - this.night), now, 0.5);
       this.pingEvery = s.target && Math.hypot(s.target[0] - s.pos[0], s.target[2] - s.pos[2]) < 220 ? 16 : 32;
       // eventos ambientales aleatorios con tasa controlada (nunca por frame)
-      this.evT += 0.2;
       const day = 1 - this.night;
-      if (rnd() < 0.2 * (0.2 + this.canyon) * 0.35) this.creak();
       if (rnd() < 0.2 * 0.18 * day * openSp && s.height > 4) this.chirp();
       if (rnd() < 0.2 * 0.1 * (0.3 + this.canyon)) this.crackle();
-      if (rnd() < 0.2 * 0.02) this.horn();
     }
 
-    this.hasTarget = !!s.target;
     if (s.target) {
       this.panner.positionX.value = s.target[0]; this.panner.positionY.value = s.target[1]; this.panner.positionZ.value = s.target[2];
     }
 
-    // planificador musical con anticipación
-    if (this.nextT < now - 1) this.nextT = now + 0.1;
-    while (this.nextT < now + 0.3) {
-      this.scheduleStep(this.step, this.nextT);
-      this.step++;
-      this.nextT += this.stepDur;
+    // música generativa (programa sus propias frases con anticipación) + llamada suave al mirador pendiente
+    const m = this.mstate;
+    m.intensity = this.intensity; m.alt = this.alt; m.open = this.open; m.calm = this.calm; m.glow = this.glow; m.found = this.found; m.night = s.night; m.env = s.env;
+    this.music.update(dt, m);
+    if (s.target && now >= this.pingAt) {
+      this.pingAt = now + (this.pingEvery > 16 ? rnd() * 8 + 26 : rnd() * 4 + 14);
+      const c = this.ctx;
+      for (const [mi, d] of [[81, 0], [88, 0.2]] as [number, number][]) {
+        const t = now + 0.05 + d, o = c.createOscillator(), g = c.createGain();
+        o.type = "sine"; o.frequency.value = mtof(mi);
+        g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.14, t + 0.04); g.gain.exponentialRampToValueAtTime(0.0001, t + 2.4);
+        o.connect(g); g.connect(this.panner); o.start(t); o.stop(t + 2.5);
+      }
     }
   }
 }

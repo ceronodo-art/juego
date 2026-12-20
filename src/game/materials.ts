@@ -280,20 +280,24 @@ const GROUND_GLSL = /* glsl */ `
   // anillo cercano: ruido completo · anillo lejano: ruido barato (el ojo no distingue la diferencia a >330 m)
   bool nearD = dist < 330.;
   float pudT = 0.60 - uWet*0.13;
-  float mott, grain, pud, crack = 0., pat = 0., moss;
+  float mott, grain, pud, crack = 0., pat = 0., moss = 0.;
   if (nearD) {
     mott = fbmw(P2*0.35, fpn*0.35);
     grain = vnw(P2*5., fpn*5.)*0.6 + vnw(P2*21., fpn*21.)*0.4;
     pud = smoothstep(pudT, pudT + 0.08, fbmw(P2*0.05 + 31., fpn*0.05));
-    float cr = abs(fbmw(P2*0.8 + 7., fpn*0.8) - 0.5);
-    crack = (1. - smoothstep(0.0, 0.014, cr)) * (1. - smoothstep(0.03, 0.15, fpn));
-    pat = smoothstep(0.7, 0.72, fbmw(P2*0.09 + 12., fpn*0.09));
-    moss = smoothstep(0.52, 0.78, fbmw(P2*0.06 + 50., fpn*0.06));
+    // grietas y parches solo se usan en calzada; el musgo solo en suelo de manzana: no se calculan donde no se ven
+    if (road) {
+      float cr = abs(fbmw(P2*0.8 + 7., fpn*0.8) - 0.5);
+      crack = (1. - smoothstep(0.0, 0.014, cr)) * (1. - smoothstep(0.03, 0.15, fpn));
+      pat = smoothstep(0.7, 0.72, fbmw(P2*0.09 + 12., fpn*0.09));
+    } else if (!walk) {
+      moss = smoothstep(0.52, 0.78, fbmw(P2*0.06 + 50., fpn*0.06));
+    }
   } else {
     mott = vnw(P2*0.35, fpn*0.35)*0.65 + vnw(P2*0.1 + 3., fpn*0.1)*0.35;
     grain = 0.5;
     pud = smoothstep(pudT, pudT + 0.08, vnw(P2*0.05 + 31., fpn*0.05)*0.62 + vnw(P2*0.13, fpn*0.13)*0.3 + 0.04);
-    moss = smoothstep(0.52, 0.78, vnw(P2*0.06 + 50., fpn*0.06)*0.7 + 0.15);
+    if (!road && !walk) moss = smoothstep(0.52, 0.78, vnw(P2*0.06 + 50., fpn*0.06)*0.7 + 0.15);
   }
   vec3 col; float rough = 0.9;
   gH = (grain - 0.5)*0.02*(1.-fdist);

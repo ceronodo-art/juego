@@ -68,7 +68,7 @@ function Compass({ heading }: { heading: number }) {
     if (Math.abs(rel) < 75) ticks.push({ a, rel, label: DIRS.find((d) => d[1] === a)?.[0] });
   }
   return (
-    <div className="relative h-9 w-[420px] max-w-[70vw] max-[900px]:max-w-[34vw] overflow-hidden border-y border-white/30 bg-black/30 backdrop-blur-[2px]"
+    <div className="relative h-9 w-[420px] max-w-[70vw] max-[900px]:max-w-[34vw] overflow-hidden border-y border-white/30 bg-black/30"
       style={{ maskImage: "linear-gradient(90deg, transparent, #000 20%, #000 80%, transparent)", WebkitMaskImage: "linear-gradient(90deg, transparent, #000 20%, #000 80%, transparent)" }}>
       {ticks.map((t) => (
         <div key={t.a} className="absolute top-0 flex -translate-x-1/2 flex-col items-center" style={{ left: `calc(50% + ${t.rel * 2.8}px)` }}>
@@ -224,7 +224,7 @@ export default function App() {
           <div className="pointer-events-none absolute left-1/2 top-4 flex -translate-x-1/2 flex-col items-center gap-2">
             <Compass heading={hud.heading} />
             {hud.targetDist >= 0 && (
-              <div className="flex items-center gap-3 border border-white/20 bg-black/35 px-3 py-1 text-xs backdrop-blur-[2px]">
+              <div className="flex items-center gap-3 border border-white/20 bg-black/35 px-3 py-1 text-xs">
                 <span className="inline-block text-lg leading-none text-[#ff9a3c]" style={{ transform: `rotate(${(hud.targetArrow * 180) / Math.PI}deg)` }}>▲</span>
                 <span className="uppercase tracking-widest text-white/60">Mirador</span>
                 <span className="font-bold">{hud.targetName}</span>
@@ -258,7 +258,7 @@ export default function App() {
 
           {toast && (
             <div key={toast.id} className="toast pointer-events-none absolute bottom-24 left-1/2 -translate-x-1/2 text-center">
-              <div className="border-y-2 border-[#ff6a2b] bg-black/55 px-4 py-3 backdrop-blur-sm sm:px-10">
+              <div className="border-y-2 border-[#ff6a2b] bg-black/55 px-4 py-3 sm:px-10">
                 <div className="text-lg font-black sm:text-2xl uppercase tracking-[0.25em]">{toast.title}</div>
                 {toast.sub && <div className="mt-1 text-sm uppercase tracking-widest text-white/70">{toast.sub}</div>}
               </div>
@@ -266,7 +266,7 @@ export default function App() {
           )}
 
           {help && phase === "playing" && !touchOn && (
-            <div className="pointer-events-none absolute bottom-6 right-6 w-[290px] border border-white/20 bg-black/45 p-3 text-[11px] leading-relaxed backdrop-blur-[2px]">
+            <div className="pointer-events-none absolute bottom-6 right-6 w-[290px] border border-white/20 bg-black/45 p-3 text-[11px] leading-relaxed">
               <div className="mb-1 flex justify-between uppercase tracking-widest text-white/50"><span>Controles</span><span>H ocultar</span></div>
               {CONTROLS.slice(0, 9).map(([k, v]) => (
                 <div key={k} className="flex gap-2"><span className="w-24 shrink-0 font-bold text-[#ff9a3c]">{k}</span><span className="text-white/75">{v}</span></div>
