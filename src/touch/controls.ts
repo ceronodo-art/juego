@@ -69,6 +69,7 @@ export class TouchControls {
   private armId: BtnId | null = null; private armRaf = 0; private armT0 = 0;
   private unsub: () => void;
   private tipT = 0; private tipStep = 0;
+  private prompt = document.createElement("button");
 
   constructor(private hub: InputHub, private hooks: TouchHooks) {
     const r = this.root;
@@ -83,6 +84,8 @@ export class TouchControls {
       r.appendChild(b); this.btns.set(d.id, b);
     }
     this.tip.className = "tc-tip"; r.appendChild(this.tip);
+    this.prompt.className = "tc-prompt"; this.prompt.type = "button"; r.appendChild(this.prompt);
+    this.prompt.addEventListener("pointerdown", this.onPrompt);
     this.bar.className = "tc-edit"; this.bar.style.display = "none"; r.appendChild(this.bar);
     this.buildBar();
     document.body.appendChild(r);
@@ -131,9 +134,17 @@ export class TouchControls {
     this.btns.get("slide")?.classList.toggle("hint", sl);
     this.btns.get("slideL")?.classList.toggle("hint", sl);
   }
+  /** Aviso de la bici (1 = subir, 2 = bajar, 0 = oculto): un botón que solo existe junto a ella; tocarlo ejecuta la misma acción que E / RT. */
+  setPrompt(kind: number) {
+    this.prompt.classList.toggle("show", kind !== 0);
+    this.prompt.classList.toggle("sm", kind === 2);
+    if (kind !== 0) this.prompt.innerHTML = `<b>${kind === 1 ? "SUBIR" : "BAJAR"}</b><span>${kind === 1 ? "a la bicicleta" : "de la bicicleta"}</span>`;
+  }
+  private onPrompt = (e: PointerEvent) => { e.preventDefault(); e.stopPropagation(); this.hub.actions?.interact(); this.hub.haptic("tap"); };
   setMuted(m: boolean) { if (m !== this.muted) { this.muted = m; this.btns.get("mute")?.classList.toggle("act", m); } }
   destroy() {
     this.unsub(); this.releaseAll();
+    this.prompt.removeEventListener("pointerdown", this.onPrompt);
     window.removeEventListener("resize", this.onResize);
     window.visualViewport?.removeEventListener("resize", this.onResize);
     window.removeEventListener("orientationchange", this.onOrient);
@@ -220,12 +231,12 @@ export class TouchControls {
     const side = left ? x > this.W * (land ? 0.5 : 0.42) : x < this.W * (land ? 0.5 : 0.58);
     return side && y > this.H * (land ? 0.14 : 0.42);
   }
-  private stop = (e: Event) => { if ((e.target as HTMLElement | null)?.closest?.(".tc-edit,.tc-tip")) return; if (e.cancelable) e.preventDefault(); };
+  private stop = (e: Event) => { if ((e.target as HTMLElement | null)?.closest?.(".tc-edit,.tc-tip,.tc-prompt")) return; if (e.cancelable) e.preventDefault(); };
 
   // ------------------------------------------------------------------ punteros
   private onDown = (e: PointerEvent) => {
     const tg = e.target as HTMLElement;
-    if (tg.closest(".tc-edit,.tc-tip")) return;
+    if (tg.closest(".tc-edit,.tc-tip,.tc-prompt")) return;
     if (e.cancelable) e.preventDefault();
     if (this.tracks.has(e.pointerId)) this.end(e.pointerId); // pointerdown con un id ya activo: el anterior murió sin pointerup → se libera, no se ignora
     if (this.tracks.size >= 8) return;

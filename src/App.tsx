@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { Engine, HudData, Quality, StoryMode } from "./game/engine";
 import type { PerfStats } from "./game/perf";
 import type { TouchControls } from "./touch/controls";
-import ControlsPanel from "./components/ControlsPanel";
+import ControlsPanel, { BTN_NAMES } from "./components/ControlsPanel";
 import { prefs, touchWanted } from "./game/prefs";
 
 type Phase = "select" | "loading" | "ready" | "playing" | "paused" | "error";
@@ -29,6 +29,7 @@ const CONTROLS: [string, string][] = [
   ["M", "Silenciar · − / + volumen"],
   ["F3", "Panel de rendimiento"],
   ["R", "Volver a un punto seguro (2 veces = inicio)"],
+  ["E (junto a la bici)", "Subir / bajar · W pedalear · S frenar · A D girar"],
 ];
 
 const TOUCH_CONTROLS: [string, string][] = [
@@ -39,7 +40,8 @@ const TOUCH_CONTROLS: [string, string][] = [
   ["DESLIZAR (en sprint)", "Deslizarte · al caer: voltereta"],
   ["SPRINT", "Activa / desactiva la carrera"],
   ["Botones superiores", "Pausa · cámara · hora del día · silencio · respawn (mantén)"],
-  ["Mando", "Stick izq. mover · der. mirar · A saltar · B deslizar · LT sprint · Start pausa"],
+  ["Aviso SUBIR / BAJAR", "Junto a la bicicleta: tócalo · joystick: arriba pedalea, abajo frena"],
+  ["Mando", "Stick izq. mover · der. mirar · A saltar · B deslizar · LT sprint · RT subir / bajar de la bici · Start pausa"],
 ];
 
 function goFullscreen() {
@@ -192,7 +194,7 @@ export default function App() {
       if (e && (phaseRef.current === "playing" || phaseRef.current === "paused")) {
         // solo se re-renderiza React cuando cambia algo que se ve en pantalla
         const h = e.hud;
-        const key = `${Math.round(h.speed * 3.6)}|${Math.round(h.height)}|${Math.round(h.heading * 2)}|${h.found}|${Math.round(h.targetDist)}|${Math.round(h.targetArrow * 20)}|${h.mode}|${h.envName}|${h.fp}|${Math.round(h.fps)}|${Math.round(h.volume * 100)}|${h.muted}`;
+        const key = `${Math.round(h.speed * 3.6)}|${Math.round(h.height)}|${Math.round(h.heading * 2)}|${h.found}|${Math.round(h.targetDist)}|${Math.round(h.targetArrow * 20)}|${h.mode}|${h.envName}|${h.fp}|${Math.round(h.fps)}|${Math.round(h.volume * 100)}|${h.muted}|${h.prompt}`;
         if (key !== hudKey.current) { hudKey.current = key; setHud({ ...h }); }
         if (perfOnRef.current) setPerf({ ...e.stats });
       }
@@ -219,6 +221,7 @@ export default function App() {
 
   const showHud = (phase === "playing" || phase === "paused") && story === "play";
   const speedKmh = hud ? Math.round(hud.speed * 3.6) : 0;
+  const padOn = !!engineRef.current?.input.padConnected;
 
   return (
     <div className="fixed inset-0 select-none overflow-hidden bg-[#0b0c0e] font-mono text-white">
@@ -259,6 +262,18 @@ export default function App() {
             </div>
             <div className="mt-2 inline-block border-l-4 border-[#ff6a2b] bg-black/40 px-2 py-0.5 text-xs uppercase tracking-[0.25em]">{hud.mode}</div>
           </div>
+
+          {hud.prompt !== 0 && !touchOn && (
+            <div className={`pointer-events-none absolute left-1/2 z-10 -translate-x-1/2 text-center ${hud.prompt === 1 ? "bottom-40" : "bottom-4 opacity-80"}`}>
+              <div className={`flex items-center whitespace-nowrap border-y-2 border-[#ff6a2b] bg-black/60 ${hud.prompt === 1 ? "gap-4 px-6 py-3" : "gap-3 px-4 py-1.5"}`}>
+                <span className="flex items-center gap-1">
+                  <kbd className={`border border-white/60 bg-white/10 px-2 py-0.5 font-black leading-none ${hud.prompt === 1 ? "text-lg" : "text-xs"}`}>E</kbd>
+                  {padOn && <kbd className="border border-white/60 bg-white/10 px-2 py-0.5 text-sm font-black leading-none">{BTN_NAMES[prefs.pad.map.interact] ?? "RT / R2"}</kbd>}
+                </span>
+                <span className={`font-black uppercase tracking-[0.25em] ${hud.prompt === 1 ? "text-sm sm:text-lg" : "text-[11px]"}`}>{hud.prompt === 1 ? "Subir a la bicicleta" : "Bajar de la bicicleta"}</span>
+              </div>
+            </div>
+          )}
 
           {hud.fp && <div className="pointer-events-none absolute left-1/2 top-1/2 h-1 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white/70" />}
 

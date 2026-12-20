@@ -5,9 +5,9 @@ import type { InputHub } from "../game/input";
 /** Panel de ajustes de control (táctil + mando). Solo se monta en pausa / pantalla de inicio: nunca durante el juego. */
 const ACTIONS: [PadAction, string][] = [
   ["jump", "Saltar"], ["slide", "Deslizar / agacharse"], ["sprint", "Sprint (mantener)"], ["camera", "Cámara 1ª/3ª"],
-  ["env", "Hora del día"], ["mute", "Silenciar"], ["respawn", "Punto seguro"], ["pause", "Pausa / continuar"],
+  ["env", "Hora del día"], ["mute", "Silenciar"], ["respawn", "Punto seguro"], ["pause", "Pausa / continuar"], ["interact", "Subir / bajar de la bici"],
 ];
-const BTN_NAMES = ["A / ✕", "B / ○", "X / □", "Y / △", "LB / L1", "RB / R1", "LT / L2", "RT / R2", "Select", "Start", "L3", "R3", "↑", "↓", "←", "→", "Home"];
+export const BTN_NAMES = ["A / ✕", "B / ○", "X / □", "Y / △", "LB / L1", "RB / R1", "LT / L2", "RT / R2", "Select", "Start", "L3", "R3", "↑", "↓", "←", "→", "Home"];
 
 function Row({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
   return (

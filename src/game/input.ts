@@ -8,7 +8,7 @@ import { prefs, type PadAction } from "./prefs";
  * una vez por frame (sin React, sin colas, sin closures).
  */
 export interface InputActions {
-  camera(): void; env(): void; mute(): void; respawn(): void; pause(): void; resume(): void; jump(): void; slide(): void;
+  camera(): void; env(): void; mute(): void; respawn(): void; pause(): void; resume(): void; jump(): void; slide(): void; interact(): void;
 }
 export type HapticKind = "jump" | "land" | "wall" | "discover" | "tap";
 
@@ -166,6 +166,7 @@ export class InputHub {
         if (edge("env")) act.env();
         if (edge("mute")) act.mute();
         if (edge("respawn")) act.respawn();
+        if (edge("interact")) act.interact();
       } else if (edge("jump")) act.resume();
     }
     this.padJumpDown = playing && down("jump");

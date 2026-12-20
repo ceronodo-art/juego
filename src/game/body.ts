@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import type { Player } from "./player";
+import { BIKE } from "./bike";
 
 const T = 0.46; // muslo
 const S = 0.46; // pierna
@@ -53,6 +54,11 @@ export class Body {
   private fpShaped = false;
   private ground: GroundPt[] = [];
   private gv = new THREE.Vector3();
+  private rideOn = false;
+  private footDown = 0; // 0 pedaleando, 1 pie izquierdo apoyado en el suelo al parar
+  private pushT = 0; // 0 normal, 1 empujándose hacia atrás con los dos pies en el suelo
+  private pushPhase = 0;
+  private ik: [number, number] = [0, 0];
 
   constructor() {
     const jacket = new THREE.MeshStandardMaterial({ color: 0x2c3238, roughness: 0.75 });
@@ -195,6 +201,8 @@ export class Body {
     this.scarf.visible = false; this.collar.visible = false; this.knot.visible = false;
     this.scarfInit = true; // al soltarse la cinemática la bufanda nace colgando de su sitio (sin saltos desde donde se quedó)
   }
+  /** Al terminar la cinemática: cabeza y bufanda visibles desde el primer frame en que la cámara se aleja (sin aparecer tarde). */
+  reveal() { this.fpOn = false; this.scarfInit = true; this.head.visible = true; this.scarf.visible = true; this.collar.visible = true; this.knot.visible = true; this.fpRestore(); }
   /** Posición de los ojos en mundo (a la altura de la visera y por delante del cuello, como los de una persona), para la cámara en primera persona. */
   headWorld(out: THREE.Vector3) {
     this.head.updateWorldMatrix(true, false);
@@ -259,6 +267,8 @@ export class Body {
   }
 
   update(dt: number, p: Player, camYaw: number, camPitch: number, fp: boolean, time: number) {
+    if (p.riding) { this.rideUpdate(dt, p, camYaw, camPitch, fp, time); return; }
+    if (this.rideOn) this.rideReset();
     const t = this.tgt;
     this.setIdle(t);
     const ph = p.stridePhase;
@@ -392,6 +402,99 @@ export class Body {
     this.updateScarf(dt, p, fp, time);
   }
 
+  // ------------------------------------------------------------------ en bicicleta
+  /**
+   * Cinemática inversa plana (2 segmentos de 0,31–0,46 m) en el plano z–y del marco de la bici: (dz, dy) = vector de la articulación al objetivo.
+   * Devuelve [ángulo del primer segmento medido desde «abajo» (+ = hacia delante) cuando la rodilla/codo se dobla hacia delante, flexión de la articulación].
+   */
+  private solve(l1: number, l2: number, dz: number, dy: number) {
+    const d = clamp(Math.hypot(dz, dy), Math.abs(l1 - l2) + 0.01, (l1 + l2) * 0.999);
+    const base = Math.atan2(dz, -dy);
+    const a = Math.acos(clamp((l1 * l1 + d * d - l2 * l2) / (2 * l1 * d), -1, 1));
+    const k = Math.PI - Math.acos(clamp((l1 * l1 + l2 * l2 - d * d) / (2 * l1 * l2), -1, 1));
+    this.ik[0] = base; this.ik[1] = a; // base + a (pierna) / base − a (brazo)
+    return k;
+  }
+  /**
+   * Pose del ciclista: cadera sobre el sillín, pies en los pedales y manos en los puños (los dos extremos de cada pierna y brazo se resuelven con IK, así que
+   * pedales y manillar giran con el pie y la mano pegados). El tronco se inclina hacia delante con la velocidad y se endereza al frenar; la bici se
+   * inclina en las curvas y el cuerpo la sigue solo en parte.
+   */
+  private rideUpdate(dt: number, p: Player, camYaw: number, camPitch: number, fp: boolean, time: number) {
+    const t = this.tgt, c = this.cur;
+    this.setIdle(t);
+    if (!this.rideOn) { this.rideOn = true; this.root.rotation.order = "YXZ"; }
+    const w = p.rideT * p.rideT * (3 - 2 * p.rideT);
+    this.breath += dt * 1.6;
+    // al parar baja el pie izquierdo al suelo; hacia atrás se empuja con los dos pies en el suelo, sin pedalear
+    const stopped = p.bv > -0.05 && !p.pedalling && (p.speed < 0.35 || (p.braking && p.speed < 1.3)); // prepara el pie antes de parar del todo
+    this.footDown += ((stopped ? 1 : 0) - this.footDown) * (1 - Math.exp(-8 * dt));
+    const pushing = p.bv < -0.05;
+    this.pushT += ((pushing ? 1 : 0) - this.pushT) * (1 - Math.exp(-8 * dt));
+    if (pushing) this.pushPhase += dt * (2.2 + Math.abs(p.bv) * 3.2);
+    const fd = this.footDown * (1 - this.pushT), pt = this.pushT;
+    const lean = 0.78 + 0.2 * clamp(p.speed / 11.5, 0, 1) - (p.braking ? 0.14 : 0) + Math.sin(this.breath) * 0.01;
+    const hipsY = BIKE.HIP_Y + 0.04;
+    // piernas: tobillo sobre el pedal (la planta del pie, girada 0,4 rad, apoya con la bola del pie sobre el pedal)
+    const th = p.crank, cr = BIKE.CRANK, hz = BIKE.HIP_Z, hy = BIKE.HIP_Y;
+    for (let side = 0; side < 2; side++) { // 0 = izquierda, 1 = derecha (la biela derecha está en fase)
+      const ph = side === 1 ? th : th + Math.PI;
+      const pz = BIKE.BB_Z + cr * Math.sin(ph), py = BIKE.BB_Y - cr * Math.cos(ph);
+      let az = pz - 0.081, ay = py + 0.136; // tobillo sobre el pedal
+      if (side === 0 && fd > 0) { az += (-0.04 - az) * fd; ay += (0.1 - ay) * fd; } // pie izquierdo al suelo al parar
+      if (pt > 0) { // hacia atrás: pasos alternos con los dos pies en el suelo
+        const sp = this.pushPhase + side * Math.PI;
+        az += (-0.02 + Math.sin(sp) * 0.22 - az) * pt;
+        ay += (0.1 + Math.max(0, Math.cos(sp)) * 0.07 - ay) * pt;
+      }
+      const kn = this.solve(T, S, az - hz, ay - hy);
+      const hip = this.ik[0] + this.ik[1];
+      if (side === 0) { t.hipL = hip; t.knL = kn; } else { t.hipR = hip; t.knR = kn; }
+    }
+    // brazos: mano en el puño (el manillar gira con la dirección)
+    const tz = hz + 0.5 * Math.sin(lean), ty = hipsY + 0.08 + 0.5 * Math.cos(lean);
+    const dl = -p.steer * 0.35, cs = Math.cos(dl), sn = Math.sin(dl), gz0 = BIKE.GRIP_Z - BIKE.STEER_Z;
+    for (let side = 0; side < 2; side++) {
+      const gx = side === 0 ? BIKE.GRIP_X : -BIKE.GRIP_X;
+      const gz = BIKE.STEER_Z + (-gx * sn + gz0 * cs);
+      const el = this.solve(0.31, 0.31, gz - tz, BIKE.GRIP_Y - ty);
+      const a1 = this.ik[0] - this.ik[1];
+      if (side === 0) { t.shL = a1 + lean; t.elL = el; } else { t.shR = a1 + lean; t.elR = el; }
+    }
+    t.abL = 0.05; t.abR = 0.05; // manos siempre en los puños
+    t.lean = lean; t.hipsY = hipsY; t.planted = 0; t.twist = -p.steer * 0.1;
+
+    // suavizado solo mientras sube (después la pose sigue exacta a los pedales y al manillar)
+    const k = p.rideT < 1 ? 1 - Math.exp(-16 * dt) : 1;
+    for (const key of POSE_KEYS) c[key] += (t[key] - c[key]) * k;
+
+    this.yaw = p.rideT < 1 ? this.yaw + wrapPi(p.heading - this.yaw) * (1 - Math.exp(-14 * dt)) : p.heading;
+    this.root.position.copy(p.pos);
+    this.root.rotation.y = this.yaw;
+    this.root.rotation.z = p.lean * w;
+    this.applyJoints();
+    // pierna de apoyo ligeramente salida e inclinación del cuerpo hacia ese lado (izquierda) al parar; rodilla interior fuera en curvas
+    this.hpL.rotation.z = -0.03 + 0.28 * Math.max(fd, pt) + Math.max(0, -p.steer) * clamp(p.speed / 6, 0, 1) * 0.25;
+    this.hpR.rotation.z = 0.03 - 0.28 * pt - Math.max(0, p.steer) * clamp(p.speed / 6, 0, 1) * 0.25;
+    this.hips.position.x = 0;
+    this.hips.position.z = hz * w;
+    this.torso.rotation.z = -p.lean * 0.3 * w; // el cuerpo no se inclina tanto como la bici
+    if (p.pedalling) { const sw = Math.sin(p.crank); this.torso.rotation.z += sw * 0.045 * w; this.hips.position.y += Math.abs(Math.cos(p.crank)) * 0.012 * w; } // balanceo y rebote con cada pedalada
+    if (p.braking && p.speed > 1) this.hips.position.z += 0.03 * w; // el peso se va hacia delante al frenar
+    this.fpOn = fp;
+    // la cabeza mira hacia donde mira la cámara, pero sin soltar el rumbo (vista de frente al pedalear)
+    const dy = clamp(wrapPi(camYaw + Math.PI - this.yaw), -1.0, 1.0);
+    this.head.rotation.y = fp ? 0 : dy * 0.55 - c.twist;
+    this.head.rotation.x = fp ? 0 : clamp(-lean * 0.8 - camPitch * 0.5, -1.0, 0.5);
+    this.head.visible = !fp;
+    this.updateScarf(dt, p, fp, time);
+  }
+  /** Al bajar: la cadera, el tronco y la inclinación vuelven a su sitio de a pie. */
+  private rideReset() {
+    this.rideOn = false;
+    this.hips.position.z = 0; this.hips.position.x = 0; this.root.rotation.z = 0; this.torso.rotation.z = 0;
+  }
+
   /**
    * Bufanda con física de tela barata: dos colas (cadenas de Verlet de 7–8 puntos, ~15 puntos en total) que cuelgan por la espalda desde el nudo.
    * Fuerzas: gravedad, viento suave con ráfagas, ARRASTRE del aire relativo a la tela (al correr se tienden hacia atrás, al caer suben, al
@@ -422,6 +525,7 @@ export class Body {
     this.sph(this.knL.matrixWorld, 0, -0.12, 0, 0.085); this.sph(this.knL.matrixWorld, 0, -0.3, 0, 0.075);
     this.sph(this.hpR.matrixWorld, 0, -0.14, 0, 0.11); this.sph(this.hpR.matrixWorld, 0, -0.33, 0, 0.1);
     this.sph(this.knR.matrixWorld, 0, -0.12, 0, 0.085); this.sph(this.knR.matrixWorld, 0, -0.3, 0, 0.075);
+    if (p.riding) { this.sph(this.root.matrixWorld, 0, 0.36, BIKE.REAR_Z, 0.3); this.sph(this.root.matrixWorld, 0, 0.99, BIKE.HIP_Z - 0.02, 0.13); } // rueda trasera y sillín
     this.invT.copy(tm).invert();
     const inv = this.invT.elements, te = tm.elements;
     // direcciones del cuerpo (mundo): derecha y arriba del torso

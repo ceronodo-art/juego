@@ -30,7 +30,7 @@ export interface TouchPrefs {
   layoutL: LayoutSet;            // posiciones personalizadas en horizontal
   layoutP: LayoutSet;            // … y en vertical
 }
-export type PadAction = "jump" | "slide" | "sprint" | "camera" | "env" | "mute" | "respawn" | "pause";
+export type PadAction = "jump" | "slide" | "sprint" | "camera" | "env" | "mute" | "respawn" | "pause" | "interact";
 export interface PadPrefs {
   deadzone: number; curve: number; sensX: number; sensY: number; invertY: boolean; rumble: boolean;
   edgeSprint: boolean;
@@ -45,7 +45,7 @@ export const DEFAULT_TOUCH: TouchPrefs = {
 };
 export const DEFAULT_PAD: PadPrefs = {
   deadzone: 0.16, curve: 1.5, sensX: 1, sensY: 0.85, invertY: false, rumble: true, edgeSprint: false,
-  map: { jump: 0, slide: 1, sprint: 6, camera: 2, env: 3, mute: 4, respawn: 5, pause: 9 },
+  map: { jump: 0, slide: 1, sprint: 6, camera: 2, env: 3, mute: 4, respawn: 5, pause: 9, interact: 7 }, // interact (RT/R2): subir / bajar de la bici
 };
 
 const KEY = "hh-input-v1";

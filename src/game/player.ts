@@ -16,6 +16,8 @@ const JUMP = 8.4;
 const STEP = 0.6;
 const H_STAND = 1.8;
 const H_LOW = 1.0;
+const BIKE_R = 0.4;      // radio de colisión de la bici (más ancha que a pie: manillar y ruedas)
+const BIKE_STEP = 0.1;   // solo baches: ni peldaños ni bordillos altos
 
 export class Player {
   pos = new THREE.Vector3();
@@ -42,6 +44,23 @@ export class Player {
   airT = 0;
   stridePhase = 0;
   sprinting = false;
+
+  // bicicleta (cuando `riding`, la física de a pie no corre: ver updateBike)
+  riding = false;
+  /** 0→1 al subir: el cuerpo camina hasta el sillín y la bici ya no se mueve sola hasta llegar. */
+  rideT = 1;
+  /** Rumbo de la bici (mismo criterio que faceYaw: avanza hacia (sin, cos)). */
+  heading = 0;
+  /** Velocidad con signo a lo largo del rumbo (m/s). */
+  bv = 0;
+  /** Dirección suavizada (−1…1, + = derecha) e inclinación visual de la bici (rad, + = hacia la derecha). */
+  steer = 0;
+  lean = 0;
+  /** Ángulos de la rueda y de la biela (rad) y estado de pedaleo / freno, para la animación y el sonido. */
+  wheel = 0;
+  crank = 0;
+  pedalling = false;
+  braking = false;
 
   onEvent: (e: PEvent, v?: number) => void = () => {};
 
@@ -80,6 +99,13 @@ export class Player {
   private noHitT = 0;
   private wallSpeed = 0;
   private lastStepHalf = 0;
+  // bicicleta: radio de colisión y escalón máximo propios (la bici no sube peldaños)
+  private rad = R;
+  private step = STEP;
+  private mFrom = new THREE.Vector2();
+  private mTo = new THREE.Vector2();
+  private revT = 0;
+  private bumpCd = 0;
 
   constructor(world: World) {
     this.world = world;
@@ -95,7 +121,43 @@ export class Player {
     this.faceYaw = yaw + Math.PI;
     this.onGround = false;
     this.stagger = 0;
+    this.riding = false; this.rad = R; this.step = STEP; this.bv = 0; this.lean = 0; this.pedalling = false; this.braking = false;
   }
+
+  // ------------------------------------------------------------------ bicicleta
+  /** Sube a la bici aparcada en (x, z) con ese rumbo: el cuerpo camina hasta el sillín en ~0,45 s. */
+  mount(x: number, z: number, heading: number, parkedLean: number) {
+    this.mFrom.set(this.pos.x, this.pos.z); this.mTo.set(x, z);
+    this.riding = true; this.rideT = 0;
+    this.heading = heading; this.faceYaw = heading;
+    this.bv = 0; this.steer = 0; this.lean = parkedLean; this.revT = 0; this.bumpCd = 0;
+    this.pedalling = false; this.braking = false;
+    this.mode = "move"; this.crouching = false; this.h = H_STAND; this.sprinting = false;
+    this.vel.set(0, -2, 0); this.speed = 0;
+    this.rad = BIKE_R; this.step = BIKE_STEP;
+  }
+  /**
+   * Baja de la bici: devuelve al jugador a pie en el primer hueco libre junto a ella (izquierda, derecha, detrás, delante; si no, encima).
+   * La bici se queda donde estaba: quien llama guarda su posición ANTES de bajar. Se conserva un poco del impulso.
+   */
+  dismount() {
+    const d = Math.sin(this.heading), e = Math.cos(this.heading), cx = this.pos.x, cz = this.pos.z, keep = this.bv;
+    this.riding = false; this.rad = R; this.step = STEP; this.rideT = 1;
+    this.pedalling = false; this.braking = false; this.lean = 0; this.steer = 0; this.bv = 0;
+    const w = this.world;
+    for (const [ox, oz] of [[e, -d], [-e, d], [-d, -e], [d, e]]) { // izquierda del rumbo, derecha, atrás, delante
+      const x = cx + ox * 0.95, z = cz + oz * 0.95;
+      if (Math.abs(x) < 1150 && Math.abs(z) < 1150 && !w.overlaps(x - R, this.pos.y + 0.05, z - R, x + R, this.pos.y + H_STAND, z + R)) { this.pos.x = x; this.pos.z = z; break; }
+    }
+    this.mode = "move"; this.crouching = false; this.h = H_STAND; this.onGround = true; this.stagger = 0;
+    const k = Math.min(Math.abs(keep), 4) * Math.sign(keep) * 0.5;
+    this.vel.set(d * k, -2, e * k);
+    this.speed = Math.abs(k);
+    this.faceYaw = this.heading;
+    this.mantleCd = 0.1;
+  }
+  /** ¿Puede subirse ahora? (a pie, en el suelo, sin tropiezo ni acrobacia en curso). */
+  get canRide() { return !this.riding && this.mode === "move" && this.onGround && this.stagger <= 0; }
 
   private canStand() {
     return !this.world.overlaps(this.pos.x - R, this.pos.y + H_LOW, this.pos.z - R, this.pos.x + R, this.pos.y + H_STAND, this.pos.z + R);
@@ -103,6 +165,7 @@ export class Player {
 
   update(dtRaw: number, inp: Inp) {
     const dt = Math.min(dtRaw, 0.05);
+    if (this.riding) { this.updateBike(dt, inp); return; }
     const sinY = Math.sin(inp.yaw), cosY = Math.cos(inp.yaw);
     const fwdX = -sinY, fwdZ = -cosY, rgtX = cosY, rgtZ = -sinY;
     let wx = fwdX * inp.f + rgtX * inp.r, wz = fwdZ * inp.f + rgtZ * inp.r;
@@ -236,7 +299,7 @@ export class Player {
       this.pos.z += this.vel.z * sd;
       this.collideH(1, this.vel.z * sd, gnd);
       landed = this.moveY(this.vel.y * sd, startGround && !this.jumped) || landed;
-      this.world.contain(this.pos, this.vel, R); // límite del mapa: a ninguna altura se puede cruzar el plano interior del muro
+      this.world.contain(this.pos, this.vel, this.rad); // límite del mapa: a ninguna altura se puede cruzar el plano interior del muro
     }
     this.onGround = landed;
     if (landed && this.vel.y > 0) this.vel.y = 0;
@@ -297,14 +360,14 @@ export class Player {
 
   // ------------------------------------------------------------------ colisiones
   private collideH(axis: 0 | 1, d: number, prevGround: boolean) {
-    const w = this.world, bx = w.bx, h = this.h;
+    const w = this.world, bx = w.bx, h = this.h, R = this.rad;
     const n = w.query(this.pos.x - R, this.pos.y + 0.001, this.pos.z - R, this.pos.x + R, this.pos.y + h, this.pos.z + R, this.q);
     for (let k = 0; k < n; k++) {
       const o = this.q[k] * 6;
       if (!(bx[o] < this.pos.x + R && bx[o + 3] > this.pos.x - R && bx[o + 2] < this.pos.z + R && bx[o + 5] > this.pos.z - R && bx[o + 1] < this.pos.y + h && bx[o + 4] > this.pos.y + 0.001)) continue;
       const top = bx[o + 4];
       const rel = top - this.pos.y;
-      if (rel <= STEP && prevGround && this.mode !== "wallrun") {
+      if (rel <= this.step && prevGround && this.mode !== "wallrun") {
         if (!w.overlaps(this.pos.x - R, top + 0.001, this.pos.z - R, this.pos.x + R, top + h, this.pos.z + R)) {
           this.pos.y = top;
           continue;
@@ -327,7 +390,7 @@ export class Player {
   }
 
   private moveY(dy: number, snap: boolean): boolean {
-    const w = this.world, bx = w.bx, h = this.h;
+    const w = this.world, bx = w.bx, h = this.h, R = this.rad;
     const prevY = this.pos.y;
     this.pos.y += dy;
     let landed = false;
@@ -355,6 +418,98 @@ export class Player {
       if (top > -1e8) { this.pos.y = top; if (this.vel.y < 0) this.vel.y = 0; landed = true; }
     }
     return landed;
+  }
+
+  // ------------------------------------------------------------------ bicicleta
+  /**
+   * Ir en bici: W / stick adelante = pedalear (acelera poco a poco hacia la velocidad de crucero; SPRINT = pedalear fuerte), S / C / stick atrás = frenar
+   * (ya parada, S mantenida da marcha atrás lenta), A D = girar (la bici se inclina; parada gira muy poco, para poder despegarse de un muro). Sin saltos,
+   * trepas ni paredes. Colisión: la misma del jugador (cápsula más ancha, sin peldaños); contra un muro pierde velocidad en vez de quedarse empujando.
+   */
+  private updateBike(dt: number, inp: Inp) {
+    this.stagger -= dt; this.landT += dt; this.mantleCd -= dt; this.bumpCd -= dt;
+    this.mode = "move"; this.sprinting = false; this.crouching = false; this.h = H_STAND; this.jumped = false;
+    if (this.rideT < 1) { // subiendo: el cuerpo camina hasta el sillín (la bici espera quieta)
+      this.rideT = Math.min(1, this.rideT + dt / 0.45);
+      const e = this.rideT * this.rideT * (3 - 2 * this.rideT);
+      this.pos.x = this.mFrom.x + (this.mTo.x - this.mFrom.x) * e; this.pos.z = this.mFrom.y + (this.mTo.y - this.mFrom.y) * e;
+      this.world.contain(this.pos, null, this.rad);
+      this.vel.set(0, -2, 0); this.speed = 0; this.onGround = true;
+      this.faceYaw = this.heading;
+      this.lean += (0 - this.lean) * (1 - Math.exp(-5 * dt));
+      return;
+    }
+    const ground = this.onGround;
+    const vyBefore = this.vel.y;
+    let v = this.bv;
+    const th = Math.max(0, inp.f), brake = Math.max(0, -inp.f, inp.crouch ? 1 : 0);
+    const full = inp.sprint ? 11.5 : 8.2, cap = full * Math.min(1, th * 1.1);
+    const roll = 0.25 + 0.006 * v * v; // resistencia a la rodadura + aire (m/s²)
+    this.pedalling = false; this.braking = false;
+    if (ground) {
+      if (brake > 0.05 && v > 0.05) { // frenar
+        v = Math.max(0, v - (2.5 + 7.5 * Math.min(1, brake)) * (0.55 + 0.45 * Math.min(1, v / 4)) * dt);
+        this.braking = true; this.revT = 0;
+      } else if (th > 0.05 && v < cap) { // pedalear: aproximación suave a la velocidad objetivo (poco a poco)
+        const pulse = 0.72 + 0.55 * Math.abs(Math.sin(this.crank)); // empuje por pedalada: fuerte en la bajada del pedal, suave entre pedaladas
+        v += Math.min((cap - v) * (inp.sprint ? 0.5 : 0.65), inp.sprint ? 3.0 : 2.4) * pulse * dt;
+        this.pedalling = true; this.revT = 0;
+      } else if (v > 0) { // rueda libre
+        v = Math.max(0, v - roll * dt);
+        if (th > 0.05 && v <= cap + 0.05) this.pedalling = true;
+        this.revT = 0;
+      }
+      // marcha atrás lenta: solo parada del todo y con ATRÁS mantenido un instante
+      if (inp.f < -0.3 && v <= 0.05) { this.revT += dt; if (this.revT > 0.3) v = Math.max(-1.6, v - 2.0 * dt); }
+      else if (v < 0) v = Math.min(0, v + 3.0 * dt);
+      if (inp.f >= -0.3 && v >= 0) this.revT = 0;
+    }
+    // giro: más ágil despacio, más abierto a velocidad; parada casi no gira (paso a paso)
+    const av = Math.abs(v);
+    this.steer += (inp.r - this.steer) * (1 - Math.exp(-7 * dt));
+    const omega = this.steer * (2.1 / (1 + 0.24 * av)) * (0.25 + 0.75 * Math.min(1, av / 0.8)); // + = derecha
+    this.heading -= omega * (v < -0.1 ? -1 : 1) * dt;
+    const lt = Math.max(-0.45, Math.min(0.45, Math.atan((v * omega) / 9.81) * 0.8)) + (av < 0.35 && !this.pedalling && v > -0.05 ? -0.07 : 0); // parada, la bici se recarga hacia el pie de apoyo (izquierda)
+    const wob = av > 0.2 && av < 2.2 ? Math.sin(this.wheel * 2.4) * 0.02 * (1 - av / 2.2) : 0; // balanceo natural a paso lento
+    this.lean += (lt + wob - this.lean) * (1 - Math.exp(-6 * dt));
+    const dx = Math.sin(this.heading), dz = Math.cos(this.heading);
+    this.vel.x = dx * v; this.vel.z = dz * v;
+    this.vel.y = ground ? -2 : Math.max(-62, this.vel.y - G * dt);
+
+    // integración con colisión (sub-pasos, igual que a pie)
+    const sx = this.pos.x, sz = this.pos.z;
+    const steps = Math.max(1, Math.ceil(dt / 0.01)), sd = dt / steps;
+    let landed = false;
+    for (let s = 0; s < steps; s++) {
+      const gnd = ground || landed;
+      this.pos.x += this.vel.x * sd; this.collideH(0, this.vel.x * sd, gnd);
+      this.pos.z += this.vel.z * sd; this.collideH(1, this.vel.z * sd, gnd);
+      landed = this.moveY(this.vel.y * sd, ground) || landed;
+      this.world.contain(this.pos, this.vel, this.rad);
+    }
+    this.onGround = landed;
+    if (landed && this.vel.y > 0) this.vel.y = 0;
+    // lo que de verdad avanzó a lo largo del rumbo: un muro de frente la detiene; rozarlo en ángulo conserva la parte que desliza
+    const along = ((this.pos.x - sx) * dx + (this.pos.z - sz) * dz) / dt;
+    const lost = v > 0 ? v - Math.max(0, along) : v < 0 ? Math.min(0, along) - v : 0;
+    if (lost > 0.01) {
+      if (lost > 4 && this.bumpCd <= 0) { this.bumpCd = 0.35; this.onEvent("land", lost * 0.9); }
+      v = v > 0 ? Math.max(0, Math.min(v, along)) : Math.min(0, Math.max(v, along));
+    }
+    this.bv = v;
+    this.vel.x = dx * v; this.vel.z = dz * v;
+    this.speed = Math.abs(v);
+    if (!ground && this.onGround && vyBefore < -3.5) { this.landT = 0; this.landImpact = -vyBefore; this.onEvent("land", -vyBefore); }
+
+    // animación: rueda ligada a la velocidad; biela ligada a ella al pedalear y, en rueda libre, se detiene con los pedales a nivel
+    this.wheel += (v / 0.34) * dt;
+    // pedaleo hacia DELANTE como en la realidad: arriba el pedal avanza, abajo retrocede (la biela gira en sentido contrario al avance)
+    if (this.pedalling && v > -0.01) this.crank -= Math.min(13, Math.max(1.6, v / (0.34 * 2.6))) * dt; // cadencia real ligada a la velocidad
+    else {
+      const lvl = Math.floor((this.crank - Math.PI / 2) / Math.PI) * Math.PI + Math.PI / 2;
+      this.crank = Math.max(lvl, this.crank - 5 * dt);
+    }
+    this.faceYaw = this.heading;
   }
 
   private startSlide(hs: number) {

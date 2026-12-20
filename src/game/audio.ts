@@ -17,6 +17,8 @@ export interface AudioState {
   env: number; found: number; near: number; // ambiente (0–3), fracción de miradores hallados (0–1), cercanía al mirador pendiente (0–1)
   /** Historia: pitido espaciado automático (true) · retumbar del derrumbe (0–1) · silencio de ambiente y efectos (0–1, final). */
   beepAuto: boolean; rumble: number; hush: number;
+  /** Bicicleta: montado, velocidad (m/s), pedaleando y frenando. */
+  bikeOn: boolean; bikeV: number; bikePedal: boolean; bikeBrake: boolean;
 }
 
 interface NVoice { src: AudioBufferSourceNode; f: BiquadFilterNode; g: GainNode; p: StereoPannerNode; free: number }
@@ -76,6 +78,8 @@ export class GameAudio {
   private rumbleG: GainNode;
   private rumbleF: BiquadFilterNode;
   private hushApplied = 0;
+  /** Voces de la bici: se crean al subir por primera vez (quien nunca la usa no paga nada). */
+  private bikeN: { tireF: BiquadFilterNode; tireG: GainNode; chainG: GainNode; tickO: OscillatorNode; tickD: GainNode; brakeG: GainNode } | null = null;
   private vol = 0.9;
   muted = false;
   ready = false;
@@ -432,6 +436,43 @@ export class GameAudio {
     const t = this.ctx.currentTime;
     this.tone(t, "square", 300, 120, 0.06, 0.08);
   }
+  /** Subir / bajar de la bici: el clic seco del pie de apoyo y un golpecito de cadena, muy suaves. */
+  bikeLatch(mount: boolean) {
+    const t = this.ctx.currentTime + 0.01;
+    this.noise(t, 0.05, "bandpass", mount ? 1500 : 1100, 700, 1.2, 0.05, 0.002);
+    this.tone(t, "sine", mount ? 150 : 120, 70, 0.09, 0.1);
+    this.noise(t + 0.09, 0.07, "bandpass", 3200, 2200, 3, 0.02, 0.002);
+  }
+  /** Voces continuas de la bici (roce del neumático, cadena / rueda libre y freno): un solo ruido en bucle repartido en tres filtros. */
+  private makeBike() {
+    const c = this.ctx, src = c.createBufferSource();
+    src.buffer = this.noiseBuf; src.loop = true; src.playbackRate.value = 0.97;
+    const band = (f: number, q: number) => { const b = c.createBiquadFilter(); b.type = "bandpass"; b.frequency.value = f; b.Q.value = q; src.connect(b); return b; };
+    const gain = () => { const g = c.createGain(); g.gain.value = 0; g.connect(this.sfxBus); return g; };
+    const tireF = band(520, 0.6), tireG = gain(); tireF.connect(tireG);
+    const chainF = band(2800, 2.5), chainG = gain(); chainF.connect(chainG);
+    const brakeF = band(4300, 6), brakeG = gain(); brakeF.connect(brakeG);
+    // carraca de la rueda libre: un oscilador cuadrado que modula la ganancia de la cadena (base y profundidad iguales = pulsos 0…A)
+    const tickO = c.createOscillator(); tickO.type = "square"; tickO.frequency.value = 20;
+    const tickD = c.createGain(); tickD.gain.value = 0; tickO.connect(tickD); tickD.connect(chainG.gain); tickO.start();
+    src.start(0, rnd() * 2);
+    return (this.bikeN = { tireF, tireG, chainG, tickO, tickD, brakeG });
+  }
+  private updateBike(dt: number, s: AudioState) {
+    const b = this.bikeN ?? (s.bikeOn ? this.makeBike() : null);
+    if (!b) return;
+    const now = this.ctx.currentTime, v = s.bikeOn ? s.bikeV : 0, k = clamp(v / 10, 0, 1), tc = 0.15;
+    // todo MUY por debajo de la música: techo ≈ 0,025 (el viento llega a 0,05 y las pisadas a 0,085)
+    b.tireG.gain.setTargetAtTime(v > 0.2 ? 0.003 + 0.016 * k * k : 0, now, tc);
+    b.tireF.frequency.setTargetAtTime(380 + v * 70, now, tc);
+    const coast = s.bikeOn && !s.bikePedal && v > 0.8, whirr = s.bikeOn && s.bikePedal ? 0.0016 + 0.0024 * k : 0;
+    const A = coast ? 0.006 + 0.008 * clamp(v / 8, 0, 1) : 0;
+    b.chainG.gain.setTargetAtTime(coast ? A / 2 : whirr, now, 0.08);
+    b.tickD.gain.setTargetAtTime(A / 2, now, 0.08);
+    b.tickO.frequency.setTargetAtTime(9 + v * 3.4, now, 0.1);
+    b.brakeG.gain.setTargetAtTime(s.bikeOn && s.bikeBrake && v > 2 ? 0.003 + 0.004 * clamp(v / 8, 0, 1) : 0, now, 0.05);
+    void dt;
+  }
 
   // ------------------------------------------------------------------ eventos ambientales raros
   private chirp() {
@@ -487,6 +528,7 @@ export class GameAudio {
     this.slideGain.gain.setTargetAtTime(s.sliding ? clamp(0.03 + s.speed / 10 * 0.08, 0, 0.13) : 0, now, 0.06);
     this.slideF.frequency.setTargetAtTime(s.surface === 2 ? 2400 : s.surface === 0 ? 1500 : 1000, now, 0.1);
     this.wallGain.gain.setTargetAtTime(s.wall ? 0.05 : 0, now, 0.06);
+    this.updateBike(dt, s);
 
     // historia: silencio del final (ambiente y efectos fuera; queda la música y el pitido), retumbar y pitido espaciado
     if (s.hush > 0 || this.hushApplied > 0) {

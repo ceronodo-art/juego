@@ -3,6 +3,7 @@ import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js
 import { World } from "./world";
 import { Player, type Inp } from "./player";
 import { Body } from "./body";
+import { BikeRig } from "./bike";
 import { GameAudio } from "./audio";
 import { SKY_UNIFORMS, makeSkyMaterial, skyVoidColor, shared, MAP_HALF, PITCH, BLOCKS } from "./materials";
 import { ATMOS, withAtmos } from "./atmosphere";
@@ -26,6 +27,8 @@ export interface HudData {
   speed: number; height: number; heading: number; found: number; total: number;
   targetDist: number; targetArrow: number; targetName: string; mode: string;
   envName: string; fps: number; fp: boolean; muted: boolean; volume: number;
+  /** Aviso de la bici: 0 = ninguno · 1 = «subir» (cerca de ella, a pie) · 2 = «bajar» (pedaleando). */
+  prompt: number;
 }
 /** Fases de la historia: cinemática inicial → juego → recuerdo de un faro → derrumbe → hospital (cinemática final) → fin. */
 export type StoryMode = "intro" | "play" | "memory" | "collapse" | "finale" | "end";
@@ -63,7 +66,7 @@ function lerpEnv(out: Env, a: Env, b: Env, t: number) {
 
 const PROBE_D = [4, 9, 16, 26];
 const PROBE_DIRS: [number, number][] = [[1, 0], [-1, 0], [0, 1], [0, -1]];
-export interface TouchUI { setContext(bits: number): void; setMuted(m: boolean): void }
+export interface TouchUI { setContext(bits: number): void; setMuted(m: boolean): void; setPrompt(kind: number): void }
 const wrapPi = (a: number) => (Number.isFinite(a) ? a - Math.round(a / (Math.PI * 2)) * Math.PI * 2 : 0);
 const hwOf = (i: number) => (i % 4 === 0 ? 17 : 9);
 const lineC = (i: number) => (i - BLOCKS / 2) * PITCH;
@@ -178,7 +181,7 @@ class MoteField {
 }
 
 export class Engine {
-  hud: HudData = { speed: 0, height: 0, heading: 0, found: 0, total: 0, targetDist: 0, targetArrow: 0, targetName: "", mode: "", envName: "", fps: 60, fp: false, muted: false, volume: 0.9 };
+  hud: HudData = { speed: 0, height: 0, heading: 0, found: 0, total: 0, targetDist: 0, targetArrow: 0, targetName: "", mode: "", envName: "", fps: 60, fp: false, muted: false, volume: 0.9, prompt: 0 };
   locked = false;
   readonly perf = new PerfMonitor();
   /** Entrada táctil + mando (el teclado/ratón siguen entrando por los manejadores de abajo, sin cambios). */
@@ -206,6 +209,11 @@ export class Engine {
   private world!: World;
   private player!: Player;
   private body!: Body;
+  private bike!: BikeRig;
+  /** Dónde está aparcada la bici (centro entre las ruedas, en el suelo), su rumbo y su inclinación sobre el pie de apoyo. */
+  private pk = { x: 17.8, y: 0, z: 25.66, yaw: 0, lean: -0.2 };
+  private bikeCd = -1;
+  private lookT = -9;
   private audio: GameAudio | null = null;
   private puffs = new PointPool(110, 0.05);
   private motes!: MoteField;
@@ -362,6 +370,13 @@ export class Engine {
     });
     this.body.scarf.traverse((o) => { const m = o as THREE.Mesh; if (m.isMesh) { m.castShadow = false; withAtmos(m.material as THREE.Material); } });
     this.scene.add(this.body.root, this.body.scarf);
+    // la bici espera apoyada en la farola de la acera junto al inicio (a la vista desde la salida); si por algún motivo ese hueco no estuviera libre, el punto libre más cercano
+    this.bike = new BikeRig();
+    this.scene.add(this.bike.root);
+    if (this.world.overlaps(this.pk.x - 0.4, 0.05, this.pk.z - 0.4, this.pk.x + 0.4, 1.8, this.pk.z + 0.4)) {
+      this.world.safeSpot(this.tmpV.set(this.pk.x, 0, this.pk.z), this.tmpV2); this.pk.x = this.tmpV2.x; this.pk.z = this.tmpV2.z; this.pk.lean = -0.17;
+    }
+    this.poseParkedBike();
     this.hud.total = this.world.beacons.length;
     this.player.onEvent = (e, v) => this.onPlayerEvent(e, v ?? 0);
 
@@ -385,7 +400,7 @@ export class Engine {
     this.input.actions = {
       camera: () => { if (this.story === "play") this.toggleCamera(); }, env: () => { if (this.story === "play") this.cycleEnv(); }, mute: () => this.toggleMute(), respawn: () => { if (this.story === "play") this.doRespawn(); },
       pause: () => this.pause(), resume: () => this.play(),
-      jump: () => { this.jumpPressed = true; }, slide: () => { this.crouchPressed = true; },
+      jump: () => { this.jumpPressed = true; }, slide: () => { this.crouchPressed = true; }, interact: () => this.interact(),
     };
     this.input.attachPad();
     document.addEventListener("pointerlockchange", this.onLockChange);
@@ -504,6 +519,7 @@ export class Engine {
   };
   private onMouse = (e: MouseEvent) => {
     if (!this.plocked || this.story === "intro") return;
+    this.lookT = this.time;
     this.yaw -= e.movementX * 0.0022;
     this.pitch = clamp(this.pitch - e.movementY * 0.0022, -1.45, 1.45);
   };
@@ -519,6 +535,7 @@ export class Engine {
     if (e.code === "KeyT" && this.story === "play") this.cycleEnv();
     if (e.code === "KeyM") this.toggleMute();
     if (e.code === "KeyR" && this.story === "play") this.doRespawn();
+    if (e.code === "KeyE") this.interact();
     if (e.code === "Minus" || e.code === "NumpadSubtract") this.setVolume(this.volume - 0.1);
     if (e.code === "Equal" || e.code === "NumpadAdd") this.setVolume(this.volume + 0.1);
   };
@@ -539,7 +556,7 @@ export class Engine {
   cycleEnv() { this.nextEnv(); this.audio?.click(); }
   toggleMute() { this.audio?.setMuted(!this.audio.muted); this.hud.muted = !!this.audio?.muted; this.ui?.setMuted(this.hud.muted); }
   /** Capa táctil (opcional): recibe el contexto de parkour para RESALTAR (nunca ejecutar) la acción disponible. */
-  attachTouchUI(ui: TouchUI | null) { this.ui = ui; }
+  attachTouchUI(ui: TouchUI | null) { this.ui = ui; ui?.setPrompt(this.hud.prompt); }
   private ui: TouchUI | null = null;
   private prevMode = "move";
   private tgtArr: [number, number, number] = [0, 0, 0];
@@ -571,11 +588,52 @@ export class Engine {
   get stats(): PerfStats { return this.perf.stats; }
 
   doRespawn() {
+    this.parkBike();
     const now = this.time;
     if (now - this.lastR < 1.2) this.player.respawn(this.world.spawn, this.world.spawnYaw);
     else this.player.respawn(this.lastSafe, this.yaw);
     this.lastR = now;
     this.cb.onToast("Regresaste a un punto seguro", "Pulsa R dos veces para volver al inicio");
+  }
+
+  // ------------------------------------------------------------------ bicicleta
+  /** Una sola acción para subir y bajar (tecla E, botón del aviso en táctil, RT en mando): solo hace algo si el aviso está a la vista. */
+  interact() {
+    if (!this.locked || this.story !== "play" || this.flying || this.time - this.bikeCd < 0.45) return;
+    const p = this.player;
+    if (this.hud.prompt === 2 && p.riding && p.rideT >= 1) {
+      this.parkBike(); p.dismount(); this.lastSafe.copy(p.pos); this.safeT = 0;
+      this.bikeCd = this.time; this.audio?.bikeLatch(false); this.input.haptic("tap");
+    } else if (this.hud.prompt === 1 && p.canRide) {
+      p.mount(this.pk.x, this.pk.z, this.pk.yaw, this.pk.lean);
+      this.bikeCd = this.time; this.audio?.bikeLatch(true); this.input.haptic("tap");
+    }
+  }
+  /** Si va en bici, la deja aparcada justo donde está (la bici se queda donde la dejes). Si aún está subiendo, sigue en su sitio. */
+  private parkBike() {
+    const p = this.player;
+    if (!p.riding || p.rideT < 1) return;
+    this.pk.x = p.pos.x; this.pk.y = p.pos.y; this.pk.z = p.pos.z; this.pk.yaw = p.heading; this.pk.lean = -0.17;
+    this.poseParkedBike();
+  }
+  private poseParkedBike() {
+    const p = this.player, k = this.pk;
+    this.bike.pose(k.x, k.y, k.z, k.yaw, k.lean, 0, p.wheel, p.crank);
+  }
+  /** Coloca la bici cada frame: sigue al jugador al ir montado; mientras sube, espera quieta mientras el cuerpo llega al sillín. */
+  private syncBike() {
+    const p = this.player, k = this.pk;
+    if (p.riding) {
+      if (p.rideT >= 1) this.bike.pose(p.pos.x, p.pos.y, p.pos.z, p.heading, p.lean, p.steer, p.wheel, p.crank);
+      else this.bike.pose(k.x, k.y, k.z, k.yaw, p.lean, 0, p.wheel, p.crank);
+    }
+    // aviso: «subir» cerca de la bici (con holgura al alejarse para que no parpadee) y «bajar» al ir montado
+    let prompt = 0;
+    if (this.story === "play" && this.locked && !this.flying) {
+      if (p.riding) prompt = p.rideT >= 1 ? 2 : 0;
+      else if (p.canRide && Math.abs(p.pos.y - k.y) < 1.2 && Math.hypot(p.pos.x - k.x, p.pos.z - k.z) < (this.hud.prompt === 1 ? 3.4 : 2.6)) prompt = 1;
+    }
+    if (prompt !== this.hud.prompt) { this.hud.prompt = prompt; this.ui?.setPrompt(prompt); }
   }
 
   // ------------------------------------------------------------------ entorno
@@ -750,8 +808,10 @@ export class Engine {
     hub.pollPad(dt, this.locked); // mando (solo cuesta algo si hay uno conectado)
     if (this.locked) { // cámara táctil/mando: se consume UNA vez por frame (aceleración + suavizado mínimo)
       hub.consumeLook(dt);
-      if (!cine && (hub.dYaw !== 0 || hub.dPitch !== 0)) { this.yaw += hub.dYaw; this.pitch = clamp(this.pitch + hub.dPitch, -1.45, 1.45); }
+      if (!cine && (hub.dYaw !== 0 || hub.dPitch !== 0)) { this.yaw += hub.dYaw; this.pitch = clamp(this.pitch + hub.dPitch, -1.45, 1.45); this.lookT = this.time; }
     }
+    // en bici la cámara va detrás: sigue poco a poco el rumbo mientras no la muevas tú (y con la bici parada no se mueve)
+    if (p.riding && p.rideT >= 1 && this.locked && !cine && p.bv > 1 && this.time - this.lookT > 1.2) this.yaw += wrapPi(p.heading + Math.PI - this.yaw) * (1 - Math.exp(-2.2 * Math.min(1, p.bv / 4) * dt));
     // teclado + analógico (táctil/mando): con solo teclado, hub.* vale 0 y el resultado es idéntico al de siempre
     const kf = (k.has("KeyW") || k.has("ArrowUp") ? 1 : 0) - (k.has("KeyS") || k.has("ArrowDown") ? 1 : 0);
     const kr = (k.has("KeyD") || k.has("ArrowRight") ? 1 : 0) - (k.has("KeyA") || k.has("ArrowLeft") ? 1 : 0);
@@ -780,7 +840,7 @@ export class Engine {
           this.safeT += dt;
           if (this.safeT > 1.0) { this.safeT = 0; this.lastSafe.copy(p.pos); }
         } else this.safeT = 0;
-        if (this.world.outside(p.pos)) p.respawn(this.lastSafe, this.yaw); // último recurso: físicamente no se puede salir del recinto
+        if (this.world.outside(p.pos)) { this.parkBike(); p.respawn(this.lastSafe, this.yaw); } // último recurso: físicamente no se puede salir del recinto
       }
       if (sp === "play") this.checkBeacons();
       // contexto para la UI táctil (solo resalta) + háptica de wallrun
@@ -793,6 +853,7 @@ export class Engine {
       this.prevMode = p.mode;
     }
 
+    if (!cine) this.syncBike();
     if (cine) this.stepIntro(dt);
     else {
       if (sp === "memory") this.stepMemory(dt);
@@ -954,6 +1015,7 @@ export class Engine {
   /** Opción del menú: volar sin colisión con los controles de siempre (mirar = rumbo, saltar = subir, agacharse = bajar, sprint = más rápido). */
   setFly(on: boolean) {
     if (on === this.flying) return;
+    if (on && this.player.riding) { this.parkBike(); this.player.dismount(); } // volar a pie: la bici se queda donde está
     this.flying = on;
     if (!on && this.storyStarted && (this.story === "play" || this.story === "memory")) this.landFromFly();
     this.redraw = true;
@@ -1003,7 +1065,7 @@ export class Engine {
     this.dip += (0 - this.dip) * (1 - Math.exp(-9 * dt));
 
     // inclinación lateral
-    const rollT = p.mode === "wallrun" && !p.wallClimb ? -p.wallSide * 0.16 : -inp.r * clamp(p.speed / 9, 0, 1) * 0.03;
+    const rollT = p.riding ? -p.lean * 0.25 : p.mode === "wallrun" && !p.wallClimb ? -p.wallSide * 0.16 : -inp.r * clamp(p.speed / 9, 0, 1) * 0.03;
     this.roll += (rollT - this.roll) * (1 - Math.exp(-8 * dt));
 
     // FOV por velocidad
@@ -1021,7 +1083,7 @@ export class Engine {
     if (this.fp) {
       this.body.headWorld(this.tmpV);
       this.bob += dt * p.speed * 1.25;
-      const bobY = p.onGround && p.mode === "move" ? Math.sin(this.bob * 2) * 0.012 * clamp(p.speed / 6, 0, 1.4) : 0;
+      const bobY = p.onGround && p.mode === "move" && !p.riding ? Math.sin(this.bob * 2) * 0.012 * clamp(p.speed / 6, 0, 1.4) : 0;
       cam.position.set(this.tmpV.x, this.tmpV.y + bobY - this.dip * 0.25, this.tmpV.z);
     } else {
       const px = p.pos.x, pz = p.pos.z, py = this.pivotY;
@@ -1038,7 +1100,7 @@ export class Engine {
       cam.position.set(px - fx * this.camDist + rx, Math.max(0.3, py - fy * this.camDist + 0.18 - this.dip * 0.35), pz - fz * this.camDist + rz);
     }
     if (this.handoff > 0) { // transición de la cinemática al juego: mezcla del ojo (1ª persona) a la cámara de siempre
-      this.handoff = Math.max(0, this.handoff - dt / 2.6);
+      this.handoff = Math.max(0, this.handoff - dt / 1.6);
       const w = sm01(this.handoff);
       this.body.headWorld(this.tmpV);
       cam.position.lerp(this.tmpV2.copy(this.tmpV), w);
@@ -1104,7 +1166,7 @@ export class Engine {
     this.player.respawn(this.world.spawn, this.yaw);
     this.pitch = clamp(this.pitch, -0.3, 0.5);
     // el juego se libera sin ningún corte: la cámara parte exactamente del ojo y se aleja con una curva suave hasta su sitio de siempre
-    this.fp = false; this.camDist = 3.9; this.handoff = 1;
+    this.fp = false; this.camDist = 3.9; this.handoff = 0.55; this.body.reveal(); // la cámara ya nace alejándose: cabeza y bufanda se ven desde el primer frame
     this.pivotY = 0;
     this.lastSafe.copy(this.world.spawn);
     this.setStory("play");
@@ -1294,7 +1356,8 @@ export class Engine {
     }
     const cosP = Math.cos(this.pitch);
     const s = this.audioState;
-    s.speed = p.speed; s.height = p.pos.y; s.pitch = this.pitch; s.onGround = p.onGround; s.sliding = p.mode === "slide"; s.wall = p.mode === "wallrun"; s.sprint = p.sprinting;
+    s.speed = p.riding ? Math.min(p.speed, 6.4) : p.speed; s.height = p.pos.y; // en bici la música reacciona como al caminar rápido: la bici no la acelera
+    s.bikeOn = p.riding && p.rideT >= 1; s.bikeV = p.speed; s.bikePedal = p.pedalling; s.bikeBrake = p.braking; s.pitch = this.pitch; s.onGround = p.onGround; s.sliding = p.mode === "slide"; s.wall = p.mode === "wallrun"; s.sprint = p.sprinting;
     s.pos[0] = this.camera.position.x; s.pos[1] = this.camera.position.y; s.pos[2] = this.camera.position.z;
     s.fwd[0] = -Math.sin(this.yaw) * cosP; s.fwd[1] = Math.sin(this.pitch); s.fwd[2] = -Math.cos(this.yaw) * cosP;
     s.target = target; s.vy = p.vel.y; s.open = this.openness; s.canyon = this.canyon; s.surface = this.surface(); s.night = this.envCur.night;
@@ -1313,7 +1376,7 @@ export class Engine {
     speed: 0, height: 0, pitch: 0, onGround: true, sliding: false, wall: false, sprint: false,
     pos: [0, 0, 0] as [number, number, number], fwd: [0, 0, -1] as [number, number, number], target: null as [number, number, number] | null,
     vy: 0, open: 0.6, canyon: 0.2, surface: 0, night: 0, vel: [0, 0, 0] as [number, number, number], yaw: 0, env: 0, found: 0, near: 0,
-    beepAuto: true, rumble: 0, hush: 0,
+    beepAuto: true, rumble: 0, hush: 0, bikeOn: false, bikeV: 0, bikePedal: false, bikeBrake: false,
   };
 
   private updateHud(dt: number) {
@@ -1321,7 +1384,7 @@ export class Engine {
     h.speed = p.speed; h.height = p.pos.y;
     const fx = -Math.sin(this.yaw), fz = -Math.cos(this.yaw);
     h.heading = ((Math.atan2(fx, -fz) * 180) / Math.PI + 360) % 360;
-    h.mode = this.flying ? "vuelo · pruebas" : p.mode === "move" ? (p.onGround ? (p.crouching ? "agachado" : p.sprinting ? "sprint" : p.speed > 0.5 ? "carrera" : "quieto") : "aire") : p.mode === "wallrun" ? (p.wallClimb ? "trepa de pared" : "carrera en pared") : p.mode === "slide" ? "deslizamiento" : p.mode === "roll" ? "voltereta" : "trepa";
+    h.mode = this.flying ? "vuelo · pruebas" : p.riding ? (p.braking ? "bicicleta · frenando" : "bicicleta") : p.mode === "move" ? (p.onGround ? (p.crouching ? "agachado" : p.sprinting ? "sprint" : p.speed > 0.5 ? "carrera" : "quieto") : "aire") : p.mode === "wallrun" ? (p.wallClimb ? "trepa de pared" : "carrera en pared") : p.mode === "slide" ? "deslizamiento" : p.mode === "roll" ? "voltereta" : "trepa";
     h.envName = ENVS[this.envIdx].name;
     h.fp = this.fp;
     this.hudFpsAcc += dt; this.hudFrames++;

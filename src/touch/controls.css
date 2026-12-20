@@ -42,3 +42,13 @@
 .tc-edit button.pri{background:#ff6a2b;color:#000;border-color:#ff6a2b;font-weight:800}
 .tc-edit button:active{background:rgba(255,106,43,.5)}
 @media (prefers-reduced-motion:reduce){.tc-btn.hint .tc-face{animation:none;box-shadow:0 0 0 4px rgba(255,154,60,.4)}}
+
+/* ---- aviso de la bici (solo junto a ella): botón grande, centrado y fuera de las zonas de los pulgares ---- */
+.tc-prompt{position:absolute;left:50%;bottom:max(18%,calc(env(safe-area-inset-bottom) + 76px));transform:translateX(-50%);display:none;flex-direction:column;align-items:center;gap:2px;min-width:170px;min-height:52px;padding:8px 22px;border:0;border-top:2px solid #ff6a2b;border-bottom:2px solid #ff6a2b;background:rgba(0,0,0,.62);color:#fff;font:inherit;text-transform:uppercase;letter-spacing:.25em;pointer-events:auto;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
+.tc-prompt.show{display:flex}
+.tc-prompt b{font-size:17px;font-weight:900;letter-spacing:.3em}
+.tc-prompt span{font-size:10px;letter-spacing:.2em;color:rgba(255,255,255,.7)}
+.tc-prompt:active{background:rgba(255,106,43,.55)}
+.tc-prompt.sm{bottom:max(3%,calc(env(safe-area-inset-bottom) + 10px));min-width:0;min-height:44px;padding:6px 18px;flex-direction:row;gap:10px;background:rgba(0,0,0,.5)}
+.tc-prompt.sm b{font-size:12px}
+.tc-prompt.sm span{font-size:10px}
