@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { mergeGeometries } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import { World } from "./world";
 import { Player, type Inp } from "./player";
 import { Body } from "./body";
@@ -200,6 +201,7 @@ export class Engine {
   private motes!: MoteField;
   private blimps: { g: THREE.Group; r: number; a: number; s: number; y: number; cx: number; cz: number }[] = [];
   private raf = 0;
+  private redraw = true;
   private running = false;
   private disposed = false;
 
@@ -367,10 +369,18 @@ export class Engine {
     window.addEventListener("blur", this.onBlur);
 
     // compilación de shaders asíncrona (KHR_parallel_shader_compile) ANTES del primer frame jugable
+    // Se compila EXACTAMENTE lo que se dibujará: con el render target HDR activo (three genera variantes distintas para pantalla y para RT; compilar
+    // sin él duplicaba ~15 shaders que nunca se usan) y con TODO lo condicional visible (polvo, brillo de farolas de noche, caras superiores del muro…),
+    // para que ningún shader se compile a mitad de partida (tirón al primer salto, al primer aterrizaje o al pasar a la noche).
     report?.(0.86, "Compilando shaders");
     this.updateCamera(0.016, { f: 0, r: 0, sprint: false, jump: false, jumpPressed: false, crouch: false, crouchPressed: false, yaw: this.yaw, pitch: this.pitch } as Inp);
     this.camera.updateMatrixWorld();
+    const hidden: THREE.Object3D[] = [];
+    this.scene.traverse((o) => { if (!o.visible) { hidden.push(o); o.visible = true; } });
+    this.renderer.setRenderTarget(this.post.sceneRT);
     try { await this.renderer.compileAsync(this.scene, this.camera); } catch { /* fallback síncrono en el primer frame */ }
+    this.renderer.setRenderTarget(null);
+    for (const o of hidden) o.visible = false;
     this.world.finishWarm();
     report?.(0.95, "Primer frame");
     this.frameWarm();
@@ -387,24 +397,24 @@ export class Engine {
     this.frame(0.016);
   }
 
+  /** Dirigibles: las 12 piezas de cada uno se funden por material (casco+góndola+aletas / luces / ventanas): 3 llamadas de dibujo en vez de 12, geometría compartida. */
   private makeBlimps() {
     const body = withAtmos(new THREE.MeshStandardMaterial({ color: 0x2b2e35, roughness: 0.6, metalness: 0.2 }));
     const light = new THREE.MeshBasicMaterial({ color: new THREE.Color(6, 0.3, 0.15) });
     const win = new THREE.MeshBasicMaterial({ color: new THREE.Color(2.2, 1.5, 0.6) });
-    const geo = new THREE.SphereGeometry(1, 24, 16);
-    const gondG = new THREE.BoxGeometry(16, 4, 5), finA = new THREE.BoxGeometry(10, 16, 0.8), finB = new THREE.BoxGeometry(10, 0.8, 16);
-    const l1G = new THREE.SphereGeometry(1.4, 8, 6), l2G = new THREE.SphereGeometry(1.2, 8, 6), winG = new THREE.BoxGeometry(1.6, 1.2, 0.2);
+    const q = new THREE.Quaternion(), m = new THREE.Matrix4(), v = new THREE.Vector3(), sc = new THREE.Vector3();
+    const part = (g: THREE.BufferGeometry, x: number, y: number, z: number, sx = 1, sy = 1, sz = 1) =>
+      g.clone().applyMatrix4(m.compose(v.set(x, y, z), q, sc.set(sx, sy, sz)));
+    const hull = new THREE.SphereGeometry(1, 24, 16), gond = new THREE.BoxGeometry(16, 4, 5), finA = new THREE.BoxGeometry(10, 16, 0.8), finB = new THREE.BoxGeometry(10, 0.8, 16);
+    const lamp1 = new THREE.SphereGeometry(1.4, 8, 6), lamp2 = new THREE.SphereGeometry(1.2, 8, 6), pane = new THREE.BoxGeometry(1.6, 1.2, 0.2);
+    const bodyG = mergeGeometries([part(hull, 0, 0, 0, 46, 13, 13), part(gond, 0, -14, 0), part(finA, -40, 0, 0), part(finB, -40, 0, 0)])!;
+    const lightG = mergeGeometries([part(lamp1, 46, 0, 0), part(lamp2, -46, 0, 0)])!;
+    const winG = mergeGeometries(Array.from({ length: 6 }, (_, k) => part(pane, -6 + k * 2.2, -14, 2.55)))!;
+    for (const t of [hull, gond, finA, finB, lamp1, lamp2, pane]) t.dispose();
     for (let i = 0; i < 4; i++) {
       const g = new THREE.Group();
-      const hull = new THREE.Mesh(geo, body); hull.scale.set(46, 13, 13); g.add(hull);
-      const gond = new THREE.Mesh(gondG, body); gond.position.y = -14; g.add(gond);
-      const fin = new THREE.Mesh(finA, body); fin.position.set(-40, 0, 0); g.add(fin);
-      const fin2 = new THREE.Mesh(finB, body); fin2.position.set(-40, 0, 0); g.add(fin2);
-      const l1 = new THREE.Mesh(l1G, light); l1.position.set(46, 0, 0); g.add(l1);
-      const l2 = new THREE.Mesh(l2G, light); l2.position.set(-46, 0, 0); g.add(l2);
-      for (let k = 0; k < 6; k++) { const w = new THREE.Mesh(winG, win); w.position.set(-6 + k * 2.2, -14, 2.55); g.add(w); }
+      g.add(new THREE.Mesh(bodyG, body), new THREE.Mesh(lightG, light), new THREE.Mesh(winG, win));
       g.traverse((o) => { o.matrixAutoUpdate = o === g; });
-      g.frustumCulled = true;
       this.scene.add(g);
       this.blimps.push({ g, r: 300 + i * 170, a: Math.random() * 6.28, s: (0.012 + i * 0.002) * (i % 2 ? -1 : 1), y: 190 + i * 45, cx: (Math.random() - 0.5) * 200, cz: (Math.random() - 0.5) * 200 });
     }
@@ -506,7 +516,7 @@ export class Engine {
   private onCtxRestored = () => {
     this.ctxLost = false;
     this.post.resetExposure();
-    this.shValidN = this.shValidF = false; this.envDirty = true; this.regenEnvMap(); // el PMREM y el shadow map eran contenido de GPU
+    this.shValidN = this.shValidF = false; this.envDirty = true; this.regenEnvMap(); this.redraw = true; // el PMREM y el shadow map eran contenido de GPU
     this.cb.onToast("Gráficos restaurados", "Tu partida sigue donde estaba");
   };
   private onVisibility = () => {
@@ -610,6 +620,7 @@ export class Engine {
     const w = this.container.clientWidth || window.innerWidth, h = this.container.clientHeight || window.innerHeight;
     const dpr = Math.min(window.devicePixelRatio || 1, this.tier.dpr);
     if (w === this.lastW && h === this.lastH && dpr === this.lastDpr) return; // nada cambió: no se reasigna ningún buffer
+    this.redraw = true; // el canvas se vacía al cambiar de tamaño: hay que repintar aunque estemos en pausa
     this.lastW = w; this.lastH = h; this.lastDpr = dpr;
     this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
@@ -669,6 +680,9 @@ export class Engine {
       if (this.disposed) return;
       this.raf = requestAnimationFrame(loop);
       if (this.ctxLost) return;
+      // en pausa la imagen está congelada bajo el menú: no se simula ni se dibuja nada (batería/temperatura) salvo que haga falta repintar
+      if (!this.locked && !this.attract && !this.redraw) { last = now; return; }
+      this.redraw = false;
       const cap = prefs.touch.fpsCap;
       if (cap > 0 && now - last < 1000 / cap - 1.5) return; // límite opcional (batería en pantallas 90/120 Hz); 0 = sin límite
       const delta = Math.max(0.01, now - last); // el timestamp de rAF puede ser anterior a performance.now(): nunca dt ≤ 0
@@ -993,7 +1007,6 @@ export class Engine {
     s.pos[0] = this.camera.position.x; s.pos[1] = this.camera.position.y; s.pos[2] = this.camera.position.z;
     s.fwd[0] = -Math.sin(this.yaw) * cosP; s.fwd[1] = Math.sin(this.pitch); s.fwd[2] = -Math.cos(this.yaw) * cosP;
     s.target = target; s.vy = p.vel.y; s.open = this.openness; s.canyon = this.canyon; s.surface = this.surface(); s.night = this.envCur.night;
-    s.danger = clamp((-p.vel.y - 8) / 16, 0, 1);
     s.env = this.envIdx; s.found = this.hud.total ? this.hud.found / this.hud.total : 0; s.near = target ? clamp(1 - (best - 40) / 260, 0, 1) : 0;
     s.vel[0] = p.vel.x; s.vel[1] = p.vel.y; s.vel[2] = p.vel.z; s.yaw = this.yaw;
     this.audio.update(adt, s);
@@ -1002,7 +1015,7 @@ export class Engine {
   private audioState = {
     speed: 0, height: 0, pitch: 0, onGround: true, sliding: false, wall: false, sprint: false,
     pos: [0, 0, 0] as [number, number, number], fwd: [0, 0, -1] as [number, number, number], target: null as [number, number, number] | null,
-    vy: 0, open: 0.6, canyon: 0.2, surface: 0, night: 0, danger: 0, vel: [0, 0, 0] as [number, number, number], yaw: 0, env: 0, found: 0, near: 0,
+    vy: 0, open: 0.6, canyon: 0.2, surface: 0, night: 0, vel: [0, 0, 0] as [number, number, number], yaw: 0, env: 0, found: 0, near: 0,
   };
 
   private updateHud(dt: number) {

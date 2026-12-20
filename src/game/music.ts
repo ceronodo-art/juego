@@ -78,6 +78,8 @@ export class Music {
   private motif: { idx: number[]; gaps: number[] } | null = null;
   private anchor = 5;
   private level = 0;      // nivel del colchón (0 = silencio)
+  /** Presencia musical suavizada (0 silencio profundo … 1 frase sonando): el ambiente la usa para quedarse siempre por debajo. */
+  get presence() { return this.level; }
   private started = false;
 
   constructor(ctx: AudioContext, out: AudioNode, echo: AudioNode) {

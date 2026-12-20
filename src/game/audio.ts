@@ -5,6 +5,7 @@ import { Music, type MusicState } from "./music";
 
 const mtof = (m: number) => 440 * Math.pow(2, (m - 69) / 12);
 const clamp = (v: number, a: number, b: number) => (v < a ? a : v > b ? b : v);
+const smooth = (a: number, b: number, x: number) => { const t = clamp((x - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); };
 const rnd = Math.random;
 
 const TOWERS: [number, number][] = [[-1750, 900], [1700, -1350], [300, 2050], [-1200, -1850]];
@@ -12,7 +13,7 @@ const TOWERS: [number, number][] = [[-1750, 900], [1700, -1350], [300, 2050], [-
 export interface AudioState {
   speed: number; height: number; pitch: number; onGround: boolean; sliding: boolean; wall: boolean; sprint: boolean;
   pos: [number, number, number]; fwd: [number, number, number]; target: [number, number, number] | null;
-  vy: number; open: number; canyon: number; surface: number; night: number; danger: number; vel: [number, number, number]; yaw: number;
+  vy: number; open: number; canyon: number; surface: number; night: number; vel: [number, number, number]; yaw: number;
   env: number; found: number; near: number; // ambiente (0–3), fracción de miradores hallados (0–1), cercanía al mirador pendiente (0–1)
 }
 
@@ -59,7 +60,6 @@ export class GameAudio {
   private intensity = 0;
   private open = 0.6;
   private canyon = 0.2;
-  private danger = 0;
   private night = 0;
   private calm = 0;
   private glow = 0;     // resplandor tras descubrir un mirador (decae en ~40 s)
@@ -125,21 +125,21 @@ export class GameAudio {
     // música generativa (colchón, melodía, aire y voz grave): ver music.ts
     this.music = new Music(c, this.musicBus, this.delayIn);
 
-    // viento espacial (HRTF): su posición se coloca contra la dirección de avance → "viento de cara"
-    this.windFilter = c.createBiquadFilter(); this.windFilter.type = "bandpass"; this.windFilter.frequency.value = 500; this.windFilter.Q.value = 0.5;
+    // viento espacial (HRTF): su posición se coloca contra la dirección de avance → "viento de cara". Es un fondo: va mucho por debajo de la música (ver update)
+    this.windFilter = c.createBiquadFilter(); this.windFilter.type = "bandpass"; this.windFilter.frequency.value = 300; this.windFilter.Q.value = 0.6;
     this.windGain = c.createGain(); this.windGain.gain.value = 0.0;
     this.windPan = c.createPanner(); this.windPan.panningModel = "HRTF"; this.windPan.distanceModel = "linear"; this.windPan.refDistance = 1; this.windPan.maxDistance = 20; this.windPan.rolloffFactor = 0.2;
     this.loopNoise(this.windFilter);
     this.windFilter.connect(this.windGain); this.windGain.connect(this.windPan); this.windPan.connect(this.sfxBus);
     const wlfo = c.createOscillator(); wlfo.frequency.value = 0.13;
-    const wlg = c.createGain(); wlg.gain.value = 150;
+    const wlg = c.createGain(); wlg.gain.value = 60;
     wlfo.connect(wlg); wlg.connect(this.windFilter.frequency); wlfo.start();
     // silbido del viento entre torres
     this.whistleF = c.createBiquadFilter(); this.whistleF.type = "bandpass"; this.whistleF.frequency.value = 900; this.whistleF.Q.value = 22;
     this.whistleG = c.createGain(); this.whistleG.gain.value = 0;
     this.loopNoise(this.whistleF); this.whistleF.connect(this.whistleG); this.whistleG.connect(this.windPan);
     const wl2 = c.createOscillator(); wl2.frequency.value = 0.21;
-    const wl2g = c.createGain(); wl2g.gain.value = 180;
+    const wl2g = c.createGain(); wl2g.gain.value = 120;
     wl2.connect(wl2g); wl2g.connect(this.whistleF.frequency); wl2.start();
 
     // deslizamiento y rozamiento en pared
@@ -401,7 +401,6 @@ export class GameAudio {
     this.intensity += (clamp(s.speed / 10.5, 0, 1) * (s.onGround ? 0.85 : 1) + (s.wall ? 0.2 : 0) - this.intensity) * k(1.6);
     const oT = clamp(s.height / 70, 0, 1) * 0.65 + clamp(s.pitch * 1.4 + 0.15, 0, 1) * 0.35 + 0.12 * this.near + 0.1 * this.calm * this.alt;
     this.open += (oT - this.open) * k(2.2);
-    this.danger += (s.danger - this.danger) * k(0.5);
     this.canyon += (s.canyon - this.canyon) * k(0.6);
     this.night = s.night;
     this.found = s.found;
@@ -419,13 +418,15 @@ export class GameAudio {
       L.forwardX.value = s.fwd[0]; L.forwardY.value = s.fwd[1]; L.forwardZ.value = s.fwd[2];
       L.upX.value = 0; L.upY.value = 1; L.upZ.value = 0;
     }
-    // viento: gana con velocidad, caída libre y altura; viene "de cara" (opuesto al movimiento)
+    // viento: MUY por debajo de la música (techo ≈ 0,05 de ganancia, antes 0,42). Casi inaudible al caminar o correr; solo se insinúa al ir a tope,
+    // en caída libre o muy arriba. Sigue la presencia de la música (se retira un poco en sus silencios) y viene "de cara" (opuesto al movimiento).
     const sp = Math.hypot(s.vel[0], s.vel[2]);
-    const fall = clamp(-s.vy / 22, 0, 1);
-    const wind = clamp(0.03 + (s.speed / 14) * 0.12 + clamp(s.height / 90, 0, 1) * 0.09 + fall * 0.18, 0, 0.42);
-    this.windGain.gain.setTargetAtTime(wind, now, 0.25);
-    this.windFilter.frequency.setTargetAtTime(380 + s.speed * 55 + s.height * 6 + fall * 900, now, 0.3);
-    this.whistleG.gain.setTargetAtTime(clamp(0.004 + (s.speed / 12) * 0.012 * (0.4 + this.canyon) + fall * 0.025, 0, 0.05), now, 0.3);
+    const fast = smooth(0.5, 1, s.speed / 14), high = smooth(0.35, 1, s.height / 120), fall = smooth(0.15, 1, -s.vy / 24);
+    const bed = 0.55 + 0.45 * this.music.presence;
+    const wind = clamp(0.003 + fast * 0.014 + high * 0.012 + fall * 0.022, 0, 0.05) * bed;
+    this.windGain.gain.setTargetAtTime(wind, now, 0.6);
+    this.windFilter.frequency.setTargetAtTime(260 + s.speed * 28 + s.height * 2.5 + fall * 420, now, 0.5);
+    this.whistleG.gain.setTargetAtTime(clamp(0.0005 + fast * 0.0025 * (0.4 + this.canyon) + fall * 0.006, 0, 0.012) * bed, now, 0.6);
     this.whistleF.frequency.setTargetAtTime(700 + s.speed * 40 + fall * 700, now, 0.4);
     if (this.windPan.positionX) {
       const inv = sp > 0.5 ? 6 / sp : 0;
@@ -433,7 +434,7 @@ export class GameAudio {
       this.windPan.positionY.setTargetAtTime(s.pos[1] + 0.6 - (s.vy * 6) / Math.max(sp, 6) * 0.2, now, 0.1);
       this.windPan.positionZ.setTargetAtTime(s.pos[2] - s.vel[2] * inv, now, 0.1);
     }
-    this.slideGain.gain.setTargetAtTime(s.sliding ? clamp(0.06 + s.speed / 10 * 0.18, 0, 0.3) : 0, now, 0.06);
+    this.slideGain.gain.setTargetAtTime(s.sliding ? clamp(0.03 + s.speed / 10 * 0.08, 0, 0.13) : 0, now, 0.06);
     this.slideF.frequency.setTargetAtTime(s.surface === 2 ? 2400 : s.surface === 0 ? 1500 : 1000, now, 0.1);
     this.wallGain.gain.setTargetAtTime(s.wall ? 0.05 : 0, now, 0.06);
 

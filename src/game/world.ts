@@ -408,9 +408,12 @@ function dressFacades(b: Builder) {
 
 export interface Chunk {
   cx: number; cz: number;
-  solid: THREE.Mesh | null; emis: THREE.InstancedMesh | null; foli: THREE.InstancedMesh | null; det: THREE.InstancedMesh | null; lines: THREE.LineSegments | null;
+  solid: THREE.Mesh | null; foli: THREE.InstancedMesh | null; det: THREE.InstancedMesh | null; lines: THREE.LineSegments | null;
   lod: number;
 }
+/** Cajas emisivas (neones, balizas) de EG×EG chunks en UNA malla instanciada: son pocas y diminutas, no merecen una llamada de dibujo por chunk. */
+const EG = 2;
+interface EmisGroup { mesh: THREE.InstancedMesh; cx: number; cz: number }
 
 /** Trozo de muro (hasta 4 segmentos de 96 m): `top` = cara superior (solo con la cámara por encima); si no, cara interior. */
 interface WallPart { mesh: THREE.Mesh; top: boolean; x0: number; x1: number; z0: number; z1: number; lod: number }
@@ -429,6 +432,7 @@ export class World {
   private stamp!: Int32Array;
   private stampId = 0;
   private chunks: Chunk[] = [];
+  private emisGroups: EmisGroup[] = [];
   private shafts: { cx: number; cz: number; w: number; d: number; H: number; inst: Inst | null }[] = [];
   private terraces = new Map<string, { cells: { x0: number; x1: number; z0: number; z1: number; h: number }[][] }>();
   private low: boolean;
@@ -1387,12 +1391,25 @@ export class World {
       mesh.receiveShadow = true;
       return mesh;
     };
-    const keys = new Set<number>([...fm.map.keys(), ...b.emis.keys(), ...b.foli.keys(), ...b.det.keys(), ...b.lines.keys()]);
+    const eg = new Map<number, Inst[]>();
+    b.emis.forEach((l, key) => {
+      const gk = Math.floor(Math.floor(key / NCH) / EG) * NCH + Math.floor((key % NCH) / EG);
+      const a = eg.get(gk);
+      if (a) for (const o of l) a.push(o); else eg.set(gk, l.slice());
+    });
+    eg.forEach((list, gk) => {
+      if (!list.length) return;
+      const m = make(boxGeo, matE, list, false);
+      m.receiveShadow = false;
+      this.group.add(m);
+      this.emisGroups.push({ mesh: m, cx: CH_ORG + ((gk % NCH) * EG + EG / 2) * CH, cz: CH_ORG + (Math.floor(gk / NCH) * EG + EG / 2) * CH });
+    });
+    const keys = new Set<number>([...fm.map.keys(), ...b.foli.keys(), ...b.det.keys(), ...b.lines.keys()]);
     keys.forEach((key) => {
-      const sm = fm.map.get(key), e = b.emis.get(key), f = b.foli.get(key), d = b.det.get(key), ln = b.lines.get(key);
+      const sm = fm.map.get(key), f = b.foli.get(key), d = b.det.get(key), ln = b.lines.get(key);
       const ix = key % NCH, iz = Math.floor(key / NCH);
       const cx = CH_ORG + (ix + 0.5) * CH, cz = CH_ORG + (iz + 0.5) * CH;
-      const ch: Chunk = { cx, cz, solid: null, emis: null, foli: null, det: null, lines: null, lod: 0 };
+      const ch: Chunk = { cx, cz, solid: null, foli: null, det: null, lines: null, lod: 0 };
       if (sm && sm.list.length) {
         const { geo, faces } = this.solidGeometry(sm.list, sm.mask);
         if (faces > 0) {
@@ -1401,7 +1418,6 @@ export class World {
           ch.solid = m; this.group.add(m);
         }
       }
-      if (e && e.length) { ch.emis = make(boxGeo, matE, e, false); ch.emis.receiveShadow = false; this.group.add(ch.emis); }
       if (f && f.length) { ch.foli = make(icoGeo, matF, f, true); this.group.add(ch.foli); }
       if (d && d.length) { ch.det = make(boxGeo, this.matC0, d, false); this.group.add(ch.det); }
       if (ln && ln.length) {
@@ -1578,17 +1594,17 @@ export class World {
 
   // ----------------------------------------------------------------- por frame
   private lastCam = new THREE.Vector3(1e9, 0, 0);
-  private lastKey = "";
+  private lastCfg = { view: -1, mid: -1, detail: -1, cables: false, night: false, den: -1, above: false };
   /**
    * Visibilidad por chunk, SIN oclusión: un chunk se dibuja si alguna parte suya puede ser visible (rango de niebla + frustum de three
    * sobre la esfera real de su malla). Los chunks se ordenan por ANILLOS de distancia (renderOrder cerca→lejos) para que el early-Z
    * de la GPU descarte el relleno de lo tapado. Cero asignaciones; si la cámara apenas se movió (< 0,5 m) y nada cambió, no se recalcula.
    */
   update(cam: THREE.Vector3, cfg: { view: number; mid: number; detail: number; cables: boolean; night: number; fogDen: number }) {
-    const night = cfg.night > 0.04;
-    const key = `${cfg.view}|${cfg.mid}|${cfg.detail}|${cfg.cables}|${night}|${cfg.fogDen.toFixed(6)}|${cam.y > WALL_TOP}`;
-    if (key === this.lastKey && cam.distanceToSquared(this.lastCam) < 0.25) return;
-    this.lastKey = key; this.lastCam.copy(cam);
+    const night = cfg.night > 0.04, above = cam.y > WALL_TOP, den = Math.round(cfg.fogDen * 1e6);
+    const k = this.lastCfg;
+    if (k.view === cfg.view && k.mid === cfg.mid && k.detail === cfg.detail && k.cables === cfg.cables && k.night === night && k.den === den && k.above === above && cam.distanceToSquared(this.lastCam) < 0.25) return;
+    k.view = cfg.view; k.mid = cfg.mid; k.detail = cfg.detail; k.cables = cfg.cables; k.night = night; k.den = den; k.above = above; this.lastCam.copy(cam);
     // Distancia a la que la niebla FogExp2 deja < 0.1 % de transmitancia: T(d) = exp(-(ρ·d)²) ⇒ d = 2.63/ρ (la niebla de altura solo añade opacidad)
     const cull = Math.min(cfg.view * 1.55 + 130, cfg.fogDen > 0 ? FOG_CUT_K / cfg.fogDen : Infinity);
     const chs = this.chunks, n = chs.length;
@@ -1605,14 +1621,18 @@ export class World {
       else if (ch.lod === 1 && nd < cfg.mid - 15) { ch.lod = 0; if (ch.solid) ch.solid.material = this.matS0; if (ch.det) ch.det.material = this.matC0; }
       const ro = nd < 60 ? 0 : nd < 130 ? 1 : nd < 220 ? 2 : nd < 350 ? 3 : nd < 550 ? 4 : nd < 850 ? 5 : 6;
       if (ch.solid) { ch.solid.visible = show; ch.solid.renderOrder = ro; }
-      if (ch.emis) { ch.emis.visible = show; ch.emis.renderOrder = ro; }
       if (ch.foli) { ch.foli.visible = show && nd < cfg.view * 1.1; ch.foli.renderOrder = ro; }
       if (ch.det) { ch.det.visible = show && nd < cfg.detail; ch.det.renderOrder = ro; }
       if (ch.lines) ch.lines.visible = show && cfg.cables && nd < 420;
     }
+    // emisivos agrupados: visibles si algún chunk de su grupo lo es (margen = radio del grupo)
+    for (const g of this.emisGroups) {
+      const dx = g.cx - cam.x, dz = g.cz - cam.z, nd = Math.max(0, Math.sqrt(dx * dx + dz * dz) - 85 * (EG - 1) - 85);
+      g.mesh.visible = Math.max(0, nd - 55) < cull;
+      g.mesh.renderOrder = nd < 60 ? 0 : nd < 130 ? 1 : nd < 220 ? 2 : nd < 350 ? 3 : nd < 550 ? 4 : nd < 850 ? 5 : 6;
+    }
     // muro: cara interior, remate y parte alta (siempre que estén en rango de niebla) y cara superior (SOLO con la cámara por encima del remate:
     // desde abajo sería una cara trasera descartada por el rasterizador, así que apagarla no cambia ningún píxel).
-    const above = cam.y > WALL_TOP;
     for (const wp of this.wallParts) {
       const dx = Math.max(wp.x0 - cam.x, 0, cam.x - wp.x1), dz = Math.max(wp.z0 - cam.z, 0, cam.z - wp.z1);
       const d = Math.sqrt(dx * dx + dz * dz);
