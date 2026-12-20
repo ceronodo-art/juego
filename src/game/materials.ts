@@ -310,52 +310,49 @@ const GROUND_GLSL = /* glsl */ `
     rough = 0.85;
     float mk = 0.;
     vec3 mcol = vec3(0.85, 0.62, 0.1);
-    // marcas viales filtradas: banda con borde ensanchado por la huella lateral; discontinuas con onda cuadrada filtrada
-    if (roadA && !roadB) {
-      float lat = dd.x;
-      bool ave = hw.x > 10.;
+    // Tramo de calle entre dos cruces (la calzada de un solo eje; el interior del cruce no lleva ninguna marca).
+    // Todo se mide desde el eje del cruce más cercano (so) para que las marcas sean simétricas, continuas y no se pisen:
+    //   [hwO+1.5, hwO+5]  paso de cebra (barras centradas en el eje de la calle, sin llegar al borde ni a la línea de borde)
+    //   > hwO+6           línea central / separadores de carril (los discontinuos reparten sus rayas para acabar justo a mitad de manzana)
+    //   siempre           líneas de borde (blancas, junto al bordillo)
+    bool one = roadA != roadB, aA = roadA;
+    float lat = aA ? dd.x : dd.y;          // distancia al eje de esta calle
+    float so = aA ? dd.y : dd.x;           // distancia, a lo largo de ella, al eje del cruce más cercano
+    float hwL = aA ? hw.x : hw.y;          // semiancho de esta calle
+    float hwO = aA ? hw.y : hw.x;          // semiancho de la que cruza
+    float fl = aA ? fp2.x : fp2.y, fs = aA ? fp2.y : fp2.x; // huella del píxel: a lo ancho / a lo largo
+    bool ave = hwL > 10.;
+    if (one) {
+      float slat = aA ? P2.x - lc.x : P2.y - lc.y;
+      float inner = step(abs(aA ? lc.x : lc.y), HALFM - 1.); // las calles pegadas al muro están cortadas por él: sin cebra
+      float g0 = hwO + 6.0;
+      float lineOn = edgeStep(g0, so, fs);
+      float span = 48. - g0, nd = max(1., floor(span / 8. + 0.5)), cell = span / nd;
+      float dashOn = lineOn * sqw((so - g0) / cell - 0.225, 1.0, 0.55, fs / cell);
+      float white = 0.;
       if (ave) {
-        mk += band(lat, 0.32, 0.10, fp2.x) + band(lat, 0.72, 0.10, fp2.x);
-        float dash = band(lat, 8.5, 0.11, fp2.x) * sqw(P2.y, 9., 0.5, fp2.y);
-        float edge = band(lat, 16.2, 0.13, fp2.x);
-        col = mix(col, vec3(0.7), clamp(dash + edge, 0., 1.) * (0.4 + 0.6*grain) * (1.-far2));
+        mk += (band(lat, 0.32, 0.10, fl) + band(lat, 0.72, 0.10, fl)) * lineOn;
+        white = band(lat, 8.5, 0.11, fl) * dashOn + band(lat, hwL - 0.8, 0.13, fl);
       } else {
-        mk += band(lat, 0.0, 0.11, fp2.x) * sqw(P2.y, 8., 0.55, fp2.y);
-        float edge = band(lat, 8.3, 0.11, fp2.x);
-        col = mix(col, vec3(0.7), edge * (0.4 + 0.6*grain) * (1.-far2));
+        mk += band(lat, 0.0, 0.11, fl) * dashOn;
+        white = band(lat, hwL - 0.7, 0.11, fl);
       }
-      float cw = edgeStep(hw.y + 1.5, dd.y, fp2.y) * (1. - edgeStep(hw.y + 5.0, dd.y, fp2.y)) * sqw(P2.x, 1.2, 0.55, fp2.x);
-      col = mix(col, vec3(0.75), cw * (0.35 + 0.5*grain) * (1.-far2));
-    } else if (roadB && !roadA) {
-      float lat = dd.y;
-      bool ave = hw.y > 10.;
-      if (ave) {
-        mk += band(lat, 0.32, 0.10, fp2.y) + band(lat, 0.72, 0.10, fp2.y);
-        float dash = band(lat, 8.5, 0.11, fp2.y) * sqw(P2.x, 9., 0.5, fp2.x);
-        float edge = band(lat, 16.2, 0.13, fp2.y);
-        col = mix(col, vec3(0.7), clamp(dash + edge, 0., 1.) * (0.4 + 0.6*grain) * (1.-far2));
-      } else {
-        mk += band(lat, 0.0, 0.11, fp2.y) * sqw(P2.x, 8., 0.55, fp2.x);
-        float edge = band(lat, 8.3, 0.11, fp2.y);
-        col = mix(col, vec3(0.7), edge * (0.4 + 0.6*grain) * (1.-far2));
-      }
-      float cw = edgeStep(hw.x + 1.5, dd.x, fp2.x) * (1. - edgeStep(hw.x + 5.0, dd.x, fp2.x)) * sqw(P2.y, 1.2, 0.55, fp2.y);
+      col = mix(col, vec3(0.7), clamp(white, 0., 1.) * (0.4 + 0.6*grain) * (1.-far2));
+      float nb = floor((hwL - 1.63) / 1.2);
+      float zone = edgeStep(hwO + 1.5, so, fs) * (1. - edgeStep(hwO + 5.0, so, fs));
+      float cw = zone * (1. - edgeStep(nb*1.2 + 0.38, abs(slat), fl)) * sqw(slat + 0.33, 1.2, 0.55, fl) * inner;
       col = mix(col, vec3(0.75), cw * (0.35 + 0.5*grain) * (1.-far2));
     }
     col = mix(col, mcol * (0.45 + 0.4*grain), clamp(mk, 0., 1.) * (1.-far2));
 
-    // asfalto: roderas pulidas por los neumáticos, alcantarillas y sumideros (solo cerca)
-    if (nearD && roadA != roadB) {
-      bool axA = roadA;
-      float lat2 = axA ? dd.x : dd.y;
-      float along = axA ? P2.y : P2.x;
-      float hwL = axA ? hw.x : hw.y;
-      float laneC = hwL*0.5;
-      float tr = abs(abs(lat2 - laneC) - 0.9);
-      float track = (1. - smoothstep(0.12, 0.5, tr)) * (0.35 + 0.65*vnw(vec2(along*0.35, lat2*2.), fpn*2.));
+    // asfalto: roderas pulidas por los neumáticos, alcantarillas y sumideros (solo cerca), siempre en el centro de un carril y lejos de cebras y rayas
+    if (nearD && one) {
+      float laneC = ave ? (lat < 8.5 ? 4.25 : 12.75) : 4.5;
+      float tr = abs(abs(lat - laneC) - 0.9);
+      float track = (1. - smoothstep(0.12, 0.5, tr)) * (0.35 + 0.65*vnw(vec2(so*0.35, lat*2.), fpn*2.));
       col *= 1. - 0.3*track;
       rough = mix(rough, 0.32, track*0.85);
-      vec2 mp = vec2(lat2 - laneC, mod(along + 17., 34.) - 17.);
+      vec2 mp = vec2(lat - (ave ? 4.25 : 4.5), mod(so - (hwO + 14.) + 17., 34.) - 17.);
       float mr = length(mp);
       float man = 1. - smoothstep(0.55, 0.6, mr);
       float ring = smoothstep(0.5, 0.55, mr) * (1. - smoothstep(0.6, 0.66, mr));
@@ -365,7 +362,7 @@ const GROUND_GLSL = /* glsl */ `
       col *= 1. - 0.35*ring;
       rough = mix(rough, 0.45, man);
       gH -= 0.012*man;
-      vec2 dp = vec2(lat2 - hwL + 0.35, mod(along + 9., 48.) - 24.);
+      vec2 dp = vec2(lat - hwL + 0.28, mod(so - hwO - 10. + 24., 48.) - 24.);
       float drain = step(abs(dp.x), 0.28) * step(abs(dp.y), 0.9) * step(0.5, fract(dp.y*5.));
       drain *= 1. - smoothstep(0.04, 0.2, fpn);
       col *= 1. - 0.75*drain;

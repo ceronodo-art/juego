@@ -34,7 +34,6 @@ const FOG_CUT_K = Math.sqrt(Math.log(1000));
  */
 const WALL_T = 30, WALL_H = 95, WALL_BODY = 260, WALL_CAP = 12, WALL_OVERHANG = 24;
 const WALL_TOP = WALL_BODY + WALL_CAP;
-export const WALL_LIMITS = { body: WALL_BODY, top: WALL_TOP, overhang: WALL_OVERHANG, thick: WALL_T };
 
 const hwOf = (i: number) => (i % 4 === 0 ? 17 : 9);
 const lineC = (i: number) => (i - BLOCKS / 2) * PITCH;
@@ -1009,7 +1008,8 @@ export class World {
         if (flightHere) {
           const n = Math.round(v.y / 0.5);
           const dir = s % 2 === 0 ? 1 : -1;
-          const start = dir === 1 ? t0 + 4 : t1 - 4;
+          // la escalera queda centrada en la manzana (t1 es el eje del cruce): entre los pasos de cebra, nunca sobre un cruce
+          const start = t1 - 48 - (dir * n) / 2;
           if (v.axisX) flight(b, start, c + hwv + 2.2, dir, 0, n, v.y / n, 4, col, rng);
           else flight(b, c + hwv + 2.2, start, 0, dir, n, v.y / n, 4, col, rng);
         }
@@ -1125,7 +1125,7 @@ export class World {
       this.signVols.push(alongX ? [hu0, hy0, n0, hu1, hy1, n1] : [n0, hy0, hu0, n1, hy1, hu1]);
     });
   }
-  /** Letreros de la historia: monolitos sobre el eje de las calles, solo en huecos libres, con colisión y una única malla. */
+  /** Letreros de la historia: monolitos en la banqueta (de cara a la calle), solo en huecos libres, con colisión y una única malla. */
   storySigns: Placed[] = [];
   /** Final de la historia: apaga haces, tráfico y brillo de farolas (flotarían en un mundo que se deshace). */
   hideFx = false;
@@ -1711,6 +1711,33 @@ export class World {
     if (p.x > L) { p.x = L; if (v && v.x > 0) v.x = 0; hit = true; } else if (p.x < -L) { p.x = -L; if (v && v.x < 0) v.x = 0; hit = true; }
     if (p.z > L) { p.z = L; if (v && v.z > 0) v.z = 0; hit = true; } else if (p.z < -L) { p.z = -L; if (v && v.z < 0) v.z = 0; hit = true; }
     return hit;
+  }
+
+  /**
+   * Punto de pie libre más cercano a `p` (anillos crecientes alrededor): sobre el suelo o la azotea más alta que haya justo debajo
+   * (nunca sobre postes ni piezas finas) y con la cápsula del jugador libre de sólidos. Se usa al apagar el vuelo de pruebas.
+   */
+  safeSpot(p: THREE.Vector3, out: THREE.Vector3): THREE.Vector3 {
+    const R = 0.4, E = WALL_IN - 2, q = this.tmp, bx = this.bx;
+    const surface = (x: number, z: number, yMax: number) => {
+      let top = 0;
+      const n = this.query(x - R, -1, z - R, x + R, yMax, z + R, q);
+      for (let k = 0; k < n; k++) {
+        const o = q[k] * 6;
+        if (bx[o + 3] - bx[o] >= 1 && bx[o + 5] - bx[o + 2] >= 1 && bx[o + 4] <= yMax && bx[o + 4] > top) top = bx[o + 4];
+      }
+      return top;
+    };
+    for (let r = 0; r <= 90; r += 1.5) {
+      const n = r === 0 ? 1 : Math.max(8, Math.ceil((Math.PI * 2 * r) / 1.5));
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * Math.PI * 2, x = p.x + Math.cos(a) * r, z = p.z + Math.sin(a) * r;
+        if (Math.abs(x) > E || Math.abs(z) > E) continue;
+        const y = surface(x, z, Math.max(0.5, p.y + 0.6));
+        if (!this.overlaps(x - R, y + 0.05, z - R, x + R, y + 1.85, z + R)) return out.set(x, y + 0.02, z);
+      }
+    }
+    return out.copy(this.spawn);
   }
 
   /** ¿Fuera del recinto del muro? (no debería ocurrir: solo se usa como último recurso para devolver al jugador a un punto seguro). */

@@ -97,6 +97,7 @@ export default function App() {
   const [panel, setPanel] = useState(false);
   const [editing, setEditing] = useState(false);
   const [engineOn, setEngineOn] = useState(false);
+  const [fly, setFly] = useState(false); // SOLO PRUEBAS (temporal): volar sin colisión
   const [story, setStory] = useState<StoryMode>("intro");
   const touchRef = useRef<TouchControls | null>(null);
   const hudKey = useRef("");
@@ -176,6 +177,7 @@ export default function App() {
     if (phase === "playing" && story === "play") tc.showTutorial();
   }, [phase, story]);
   useEffect(() => { touchRef.current?.setEditing(editing); }, [editing]);
+  useEffect(() => { engineRef.current?.setFly(fly); }, [fly, engineOn]);
   useEffect(() => { // la pantalla no se apaga mientras juegas (móvil)
     if (phase !== "playing" || !touchOn) return;
     let dead = false, lock: { release?: () => Promise<void> } | null = null;
@@ -346,7 +348,13 @@ export default function App() {
             <div className="mt-6 flex flex-wrap items-center gap-3">
               <div className="inline-block bg-[#ff6a2b] px-10 py-3 text-base font-black uppercase tracking-[0.4em] text-black">{touchOn ? "Toca para jugar" : "Clic para jugar"}</div>
               <button onClick={(e) => { e.stopPropagation(); setPanel(true); }} className="min-h-11 border border-white/40 bg-black/40 px-5 text-xs uppercase tracking-[0.3em] text-white/85">Ajustes de control</button>
+              {/* SOLO PRUEBAS (temporal, se quitará): vuelo sin colisión para revisar el mapa y los faros */}
+              <button role="switch" aria-checked={fly} onClick={(e) => { e.stopPropagation(); setFly((v) => !v); }}
+                className={`min-h-11 border px-5 text-xs uppercase tracking-[0.3em] ${fly ? "border-[#ff6a2b] bg-[#ff6a2b]/20 text-[#ffb08a]" : "border-white/40 bg-black/40 text-white/85"}`}>
+                Volar (pruebas): {fly ? "sí" : "no"}
+              </button>
             </div>
+            {fly && <div className="mt-2 text-[11px] text-[#ffb08a]">Vuelo sin colisión: mueve hacia donde miras · Saltar sube · Agacharse baja · Sprint acelera. Al apagarlo vuelves de pie al suelo más cercano.</div>}
             <div className="mt-3 text-[11px] text-white/45">Usa auriculares: el sonido es espacial. Un haz de luz naranja marca el faro más cercano.</div>
           </div>
         </div>

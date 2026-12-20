@@ -79,22 +79,27 @@ export function signBox(p: Placed): [number, number, number, number, number, num
 
 const hwOf = (i: number) => (i % 4 === 0 ? 17 : 9);
 const lineC = (i: number) => (i - BLOCKS / 2) * PITCH;
+/** Centro de la banqueta (la calzada acaba en hw, la banqueta mide 3 m) y margen hasta el paso de cebra del cruce más cercano. */
+const WALK_MID = 1.5, CROSS_CLEAR = 10;
 
 /**
- * Coloca los monolitos con letrero sobre el eje de las calles (de cara a quien corre por ellas), siempre en un hueco libre.
- * Determinista. `free` es la comprobación de volumen libre del generador de la ciudad.
+ * Coloca los monolitos con letrero SOBRE LA BANQUETA, paralelos a la calzada y de cara a ella (se leen corriendo por la calle y por la acera),
+ * nunca sobre el asfalto, ni en un cruce, ni sobre el paso de cebra. Siempre en un hueco libre. Determinista.
+ * `free` es la comprobación de volumen libre del generador de la ciudad.
  */
 export function layoutSigns(beacons: { x: number; z: number }[], free: (x0: number, y0: number, z0: number, x1: number, y1: number, z1: number) => boolean): Placed[] {
-  interface Cand { x: number; z: number; axisZ: boolean }
-  const cands: Cand[] = [];
-  for (const axisZ of [true, false]) {
+  const cands: { x: number; z: number; axisZ: boolean }[] = [];
+  for (const alongX of [false, true]) { // calle que corre a lo largo de x (z = const) o de z (x = const)
     for (let li = 1; li < BLOCKS; li++) {
-      if ((axisZ && li === 16) || (!axisZ && li === 8)) continue; // calles bajo los viaductos
+      const hw = hwOf(li);
       for (let k = 0; k < BLOCKS; k++) {
-        const t0 = lineC(k) + hwOf(k) + 3, t1 = lineC(k + 1) - hwOf(k + 1) - 3;
-        for (const f of [0.25, 0.5, 0.75]) {
+        const t0 = lineC(k) + hwOf(k) + CROSS_CLEAR, t1 = lineC(k + 1) - hwOf(k + 1) - CROSS_CLEAR;
+        for (const f of [0.12, 0.3, 0.5, 0.7, 0.88]) {
           const t = t0 + (t1 - t0) * f;
-          cands.push(axisZ ? { x: lineC(li), z: t, axisZ } : { x: t, z: lineC(li), axisZ });
+          for (const side of [-1, 1]) {
+            const lat = lineC(li) + side * (hw + WALK_MID);
+            cands.push(alongX ? { x: t, z: lat, axisZ: true } : { x: lat, z: t, axisZ: false });
+          }
         }
       }
     }

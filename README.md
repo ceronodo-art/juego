@@ -1,42 +1,37 @@
 # Horizonte de Hormigón
 
-Juego web de exploración y parkour en una ciudad brutalista procedural (React + Vite + three.js).
+Juego web de exploración y parkour en una ciudad brutalista procedural, distópica y contemplativa (React + Vite + three.js).
+Una historia de coma contada con letreros, una cinemática inicial, un recuerdo corto en cada uno de los 12 faros y una cinemática final en el hospital.
 
 ```bash
 npm install
-npm run dev        # desarrollo
+npm run dev        # desarrollo (expone window.__game para pruebas)
 npm run build      # dist/index.html (un solo archivo)
 npx tsc --noEmit   # comprobación de tipos
 ```
 
-## Etapa «La historia» (esta versión)
-Solo se añade la historia; ciudad, aspecto, música, parkour, calidades y controles (PC, móvil, tablet, mando) no se tocan.
+## Esta versión (correcciones y optimización; aspecto, música y parkour sin cambios)
 
-- **Argumento**: el protagonista nunca ha salido de la ciudad (salir cuesta demasiado: un gobierno los divide en clases). Un accidente lo deja en coma y despierta en el centro sin recordar nada.
-- **Letreros** (`src/game/story.ts`): 32 monolitos de hormigón con texto corto sobre el eje de las calles (4 junto al inicio, 1 junto a cada faro, 16 repartidos). Una sola malla y un solo atlas (1 llamada de dibujo), con colisión y sombras, siempre en huecos libres.
-- **Cinemática inicial** (`src/game/intro.ts`, ~31 s, dentro del juego): primera persona, tumbado en la calle, abre los ojos (párpados + visión borrosa), mira alrededor, ve su mano, se incorpora, se pone de pie y se libera el juego. Usa la misma malla del cuerpo en 1ª persona.
-- **12 faros** (antes «miradores»): cada uno dispara un recuerdo corto (foto vieja dibujada en 2D + una línea). El 12.º, el **faro del recuerdo** (el último que se descubre), hace que el mundo se deshaga en cubos desde el horizonte hasta el blanco.
-- **El pitido**: de vez en cuando suena un pitido sin explicación (`audio.beep`); es la máquina del hospital.
-- **Cinemática final** (`src/game/finale.ts`): escena aparte (cuarto de hospital sencillo): abre los ojos, techo, máquina (izquierda, con ECG animado) y luego la ventana (derecha) con el atardecer. Solo la máquina, el atardecer y la música; sin ninguna frase. Al terminar, negro y un único botón-icono ↺ para volver a empezar.
+1. **Recuerdos en orden, sin repetirse.** El contador de faros es único (`Engine.foundCount`): el faro n-ésimo que se descubre, sea cual sea, da el recuerdo n
+   (12 escenas y 12 frases distintas en `src/game/story.ts`); el 12.º es el del accidente y desencadena el derrumbe y el final. Volver a un faro ya descubierto no da nada.
+2. **Contadores verdaderos.** Marcador, letrero grande («FARO n/12» + nombre), etiqueta de la pantalla de recuerdo y audio leen el mismo valor.
+3. **Calles.** El shader del suelo (`GROUND_GLSL`) mide todo desde el eje del cruce más cercano:
+   cebra en `[hw+1.5, hw+5]` con barras centradas y sin tocar los bordes; líneas centrales y separadores de carril empiezan después de la cebra, con rayas repartidas para
+   acabar justo a mitad de manzana; líneas de borde continuas; sin marcas dentro del cruce ni en las calles cortadas por el muro; alcantarillas, roderas y sumideros en el centro
+   de un carril, fuera de cebras y rayas. Las escaleras de acceso a los viaductos estaban sobre cruces: ahora quedan centradas en la manzana.
+   Los letreros de la historia van en la **banqueta**, paralelos a la calzada y de cara a ella, lejos de cruces y cebras (nunca sobre el asfalto).
+4. **Rendimiento / carga / memoria** (sin tocar resolución, sombras, efectos, distancia ni detalle):
+   - La habitación del hospital (22 → 35 shaders, textura de cielo, mapa de sombras) ya no se crea ni compila al cargar: se prepara durante el 12.º recuerdo.
+   - Las capas DOM de la historia (párpados, recuerdo, fundidos) usan `display:none` cuando no se ven: antes `visibility:hidden` + `will-change` mantenían ~4 capas
+     casi a pantalla completa que el compositor del móvil mezclaba sobre el canvas en cada frame.
+   - Código muerto eliminado (`handWorld`, `WALL_LIMITS`, `IntroFrame.black`, dependencias `clsx`/`tailwind-merge`, utilidades sin uso).
+5. **Volar (solo pruebas, temporal).** Menú de pausa / «Ciudad lista» → «Volar (pruebas)». Sin colisión: mueve hacia donde mira la cámara, Saltar sube, Agacharse baja,
+   Sprint acelera (mismos controles en teclado, táctil y mando). Al apagarlo, `World.safeSpot` coloca al jugador de pie en el punto libre más cercano
+   (suelo o azotea justo debajo), sin caída y sin quedar dentro de un edificio. Para quitarlo: `Engine.setFly/flyStep/landFromFly`, `World.safeSpot` y el botón de `App.tsx`.
+6. **Cinemáticas.** `src/game/cine.ts`: curvas cúbicas monótonas (PCHIP) con velocidad continua en lugar de «frenar en cada punto clave».
+   Inicial: pose del cuerpo por fases sin paradas, balanceo de mareo que se calma, FOV que se abre y **traspaso sin corte** del ojo a la cámara de juego.
+   Final: la cabeza gira alrededor del cuello (paralaje natural), respiración y mismas pausas en la máquina y la ventana. Siguen siendo escenas en tiempo real, sin vídeo y sin frases.
 
-Coste: el desmoronamiento es un salto uniforme en el shader de niebla (≈0 cuando está apagado); el desenfoque de ojos solo corre durante las cinemáticas; el hospital es otra escena (sus luces no encarecen la ciudad) y se precompila/prepara durante la carga.
-
----
-## Cambios de esta versión
-1. **Objetos ordenados**: la estructura se genera completa y el equipamiento (coches, farolas, postes, azoteas, fachadas, árboles, puentes)
-   solo se coloca si su volumen está libre (`Builder.free` en `src/game/world.ts`). Azoteas con composición fija (fila de equipos con colector
-   apoyado y terminado en los equipos, casetón, depósito sobre patas, mástil con base), contenedores en patio ordenado, racks de tuberías con
-   travesaños, muros en escalera, jardín en retícula, coches aparcados junto al bordillo con bajos. Auditoría: 0 objetos flotando, 0 props atravesados.
-2. **Música** (`src/game/music.ts`): generativa, triste y suave (senos/triángulos), con silencios, motivos que se transforman y reacción suave a
-   altura, velocidad, miradores y ambiente. Sin dron grave, tensión, percusión ni sierras.
-3. **Rendimiento**: sin `backdrop-filter` sobre el canvas (coste de compositor en móvil), shader de suelo con ruido calculado solo donde se usa,
-   menos objetos de detalle superpuestos y código/archivos de prueba eliminados. Calidad gráfica y sombras sin cambios.
-
-## Cambios de esta versión (optimización + mezcla de audio)
-- **Sin tirones por shaders**: el calentamiento compila ahora con el render target HDR real y con todo lo condicional visible (polvo, brillo de farolas
-  nocturnas, caras superiores del muro). Programas compilados 40 → 26 y ninguno a mitad de partida (antes: al primer salto/aterrizaje y al pasar a la noche).
-- **Menos llamadas de dibujo**: las cajas emisivas pasan de una malla por chunk (~120 por vista) a una por 2×2 chunks, y cada dirigible de 12 mallas a 3.
-- **Sin trabajo oculto**: en pausa el juego deja de simular y dibujar (la imagen está congelada bajo el menú); `World.update` ya no construye cadenas por frame.
-- **Viento**: ahora es un fondo. Techo de ganancia 0,42 → 0,05, filtro más oscuro, silbido ~4× más bajo y presencia ligada a la música; solo se insinúa a
-  gran velocidad, en caída o muy arriba. Medido (RMS): de +4 dB sobre la música en una torre a −25 dB; en caída de +0,6 a −12 dB.
-- Calidad gráfica, sombras, distancia de vista, música y gameplay sin cambios (comparación píxel a píxel con la versión anterior).
+## Limitaciones
+- No se pudo medir en un teléfono real: la optimización se basó en análisis del pipeline y en mediciones de programas de shader / capas, no en FPS de dispositivo.
+- «Volar» está pensado solo para pruebas y no tiene ajustes.

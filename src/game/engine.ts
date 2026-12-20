@@ -18,6 +18,7 @@ import { StoryFX } from "./storyfx";
 import { introFrame, INTRO_DUR } from "./intro";
 import { Finale, EYE, YAW_FRONT, YAW_MACHINE, YAW_WINDOW, PITCH_MACHINE, PITCH_WINDOW } from "./finale";
 import { MEMORIES } from "./story";
+import { curve, sm01 } from "./cine";
 
 export type Quality = QualityId;
 
@@ -33,13 +34,7 @@ export interface Callbacks {
   onLock: (locked: boolean) => void;
   onStory: (mode: StoryMode) => void;
 }
-const sm01 = (x: number) => { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); };
-/** Curva por tramos suavizada entre puntos [t, valor]. */
-function kf(t: number, pts: number[][]): number {
-  if (t <= pts[0][0]) return pts[0][1];
-  for (let i = 1; i < pts.length; i++) if (t <= pts[i][0]) return pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * sm01((t - pts[i - 1][0]) / (pts[i][0] - pts[i - 1][0]));
-  return pts[pts.length - 1][1];
-}
+const kf = curve;
 interface Env {
   name: string; elev: number; az: number; sunI: number; hemiI: number; fogMul: number; night: number; sunSize: number; exposure: number; envI: number;
   wet: number; fogH: number; scat: number; bloom: number; sat: number;
@@ -277,6 +272,7 @@ export class Engine {
   private hush = 0;
   private baseYaw = 0;
   private introRise = 0;
+  private handoff = 0;
 
   private time = 0;
   private lastSafe = new THREE.Vector3();
@@ -375,7 +371,6 @@ export class Engine {
     this.scene.add(this.motes.points);
     this.makeBlimps();
     this.fx = new StoryFX(this.container);
-    this.finale = new Finale(this.shadowsOn);
 
     this.applyStep();
     this.applyEnv(true);
@@ -413,13 +408,6 @@ export class Engine {
     try { await this.renderer.compileAsync(this.scene, this.camera); } catch { /* fallback síncrono en el primer frame */ }
     this.renderer.setRenderTarget(null);
     for (const o of hidden) o.visible = false;
-    // la habitación del final (escena aparte): sus shaders y su mapa de sombras estático se preparan ahora, para que el final no tenga tirones
-    try { await this.renderer.compileAsync(this.finale!.scene, this.camera); } catch { /* se compila en el primer frame */ }
-    this.renderer.setRenderTarget(this.post.sceneRT);
-    this.camera.position.copy(EYE); this.camera.rotation.set(0.1, YAW_FRONT, 0, "YXZ"); this.camera.updateMatrixWorld();
-    if (this.shadowsOn) { this.finale!.sun.shadow.needsUpdate = true; this.renderer.shadowMap.needsUpdate = true; }
-    this.renderer.render(this.finale!.scene, this.camera);
-    this.renderer.setRenderTarget(null);
     this.world.finishWarm();
     report?.(0.95, "Primer frame");
     this.frameWarm();
@@ -779,18 +767,21 @@ export class Engine {
 
     if (this.attract) this.yaw += dt * 0.06;
     if (this.locked && !cine) {
-      // subpasos de física solo cuando el frame es largo (<54 fps): estabilidad sin cambiar la sensación a 60 fps
-      const sub = dt > 0.0185 ? Math.ceil(dt / 0.0185) : 1;
-      const h = dt / sub;
-      for (let s = 0; s < sub; s++) {
-        p.update(h, inp);
-        if (s === 0) { inp.jumpPressed = false; inp.crouchPressed = false; }
+      if (this.flying && sp === "play") this.flyStep(dt, inp);
+      else {
+        // subpasos de física solo cuando el frame es largo (<54 fps): estabilidad sin cambiar la sensación a 60 fps
+        const sub = dt > 0.0185 ? Math.ceil(dt / 0.0185) : 1;
+        const h = dt / sub;
+        for (let s = 0; s < sub; s++) {
+          p.update(h, inp);
+          if (s === 0) { inp.jumpPressed = false; inp.crouchPressed = false; }
+        }
+        if (p.onGround && p.mode === "move" && p.speed < 7) {
+          this.safeT += dt;
+          if (this.safeT > 1.0) { this.safeT = 0; this.lastSafe.copy(p.pos); }
+        } else this.safeT = 0;
+        if (this.world.outside(p.pos)) p.respawn(this.lastSafe, this.yaw); // último recurso: físicamente no se puede salir del recinto
       }
-      if (p.onGround && p.mode === "move" && p.speed < 7) {
-        this.safeT += dt;
-        if (this.safeT > 1.0) { this.safeT = 0; this.lastSafe.copy(p.pos); }
-      } else this.safeT = 0;
-      if (this.world.outside(p.pos)) p.respawn(this.lastSafe, this.yaw); // último recurso: físicamente no se puede salir del recinto
       if (sp === "play") this.checkBeacons();
       // contexto para la UI táctil (solo resalta) + háptica de wallrun
       let bits = 0;
@@ -806,7 +797,7 @@ export class Engine {
     else {
       if (sp === "memory") this.stepMemory(dt);
       else if (sp === "collapse") this.stepCollapse(dt);
-      this.body.update(dt, p, this.yaw, this.pitch, this.fp, this.time);
+      this.body.update(dt, p, this.yaw, this.pitch, this.fp || this.handoff > 0.5, this.time);
       this.updateCamera(dt, inp);
     }
     this.camera.updateMatrixWorld();
@@ -958,6 +949,43 @@ export class Engine {
     this.shDirtyN = this.shDirtyF = false;
   }
 
+  // ------------------------------------------------------------------ vuelo (SOLO PARA PRUEBAS; temporal: se quitará)
+  private flying = false;
+  /** Opción del menú: volar sin colisión con los controles de siempre (mirar = rumbo, saltar = subir, agacharse = bajar, sprint = más rápido). */
+  setFly(on: boolean) {
+    if (on === this.flying) return;
+    this.flying = on;
+    if (!on && this.storyStarted && (this.story === "play" || this.story === "memory")) this.landFromFly();
+    this.redraw = true;
+  }
+  private flyStep(dt: number, inp: Inp) {
+    const p = this.player, cp = Math.cos(this.pitch);
+    const fx = -Math.sin(this.yaw) * cp, fy = Math.sin(this.pitch), fz = -Math.cos(this.yaw) * cp;
+    const rx = Math.cos(this.yaw), rz = -Math.sin(this.yaw);
+    let dx = fx * inp.f + rx * inp.r, dy = fy * inp.f + ((inp.jump ? 1 : 0) - (inp.crouch ? 1 : 0)), dz = fz * inp.f + rz * inp.r;
+    const l = Math.hypot(dx, dy, dz);
+    if (l > 1) { dx /= l; dy /= l; dz /= l; }
+    const sp = inp.sprint ? 70 : 20, k = 1 - Math.exp(-7 * dt);
+    p.vel.x += (dx * sp - p.vel.x) * k; p.vel.y += (dy * sp - p.vel.y) * k; p.vel.z += (dz * sp - p.vel.z) * k;
+    p.pos.addScaledVector(p.vel, dt);
+    this.world.contain(p.pos, p.vel, 0.32); // el muro del mapa sigue siendo el límite
+    if (p.pos.y < 0.02) { p.pos.y = 0.02; if (p.vel.y < 0) p.vel.y = 0; }
+    if (p.pos.y > 420) { p.pos.y = 420; if (p.vel.y > 0) p.vel.y = 0; }
+    p.mode = "move"; p.onGround = false; p.crouching = false; p.sprinting = false; p.h = 1.8;
+    p.speed = Math.hypot(p.vel.x, p.vel.z);
+    inp.jumpPressed = false; inp.crouchPressed = false;
+  }
+  /** Al apagar el vuelo: el jugador queda de pie en el punto libre más cercano (suelo o azotea justo debajo), sin caer ni dentro de un edificio. */
+  private landFromFly() {
+    const p = this.player;
+    this.world.safeSpot(p.pos, this.tmpV);
+    p.respawn(this.tmpV, this.yaw);
+    p.pos.copy(this.tmpV);
+    this.lastSafe.copy(this.tmpV);
+    this.pivotY = 0; this.camDist = Math.min(this.camDist, 3);
+    p.onGround = true; // aterrizaje directo: sin impacto ni «voltereta»
+  }
+
   // ------------------------------------------------------------------ cámara
   private updateCamera(dt: number, inp: Inp) {
     const p = this.player, cam = this.camera;
@@ -1001,7 +1029,7 @@ export class Engine {
       // evitar atravesar muros
       let dist = desired;
       const w = this.world;
-      for (let t = 0.5; t <= desired; t += 0.3) {
+      for (let t = 0.5; t <= desired && !this.flying; t += 0.3) {
         const cx = px - fx * t, cy = py - fy * t, cz = pz - fz * t;
         if (cy < 0.25 || w.query(cx - 0.18, cy - 0.18, cz - 0.18, cx + 0.18, cy + 0.18, cz + 0.18, this.qbuf) > 0) { dist = Math.max(0.6, t - 0.35); break; }
       }
@@ -1009,27 +1037,35 @@ export class Engine {
       const rx = Math.cos(this.yaw) * 0.5 * Math.min(1, this.camDist / 2), rz = -Math.sin(this.yaw) * 0.5 * Math.min(1, this.camDist / 2);
       cam.position.set(px - fx * this.camDist + rx, Math.max(0.3, py - fy * this.camDist + 0.18 - this.dip * 0.35), pz - fz * this.camDist + rz);
     }
+    if (this.handoff > 0) { // transición de la cinemática al juego: mezcla del ojo (1ª persona) a la cámara de siempre
+      this.handoff = Math.max(0, this.handoff - dt / 2.6);
+      const w = sm01(this.handoff);
+      this.body.headWorld(this.tmpV);
+      cam.position.lerp(this.tmpV2.set(this.tmpV.x - Math.sin(this.yaw) * 0.09, this.tmpV.y + 0.03, this.tmpV.z - Math.cos(this.yaw) * 0.09), w);
+    }
     // el near plane nunca puede cortar un muro (se vería el interior hueco): esfera de seguridad = esquina del near plane + margen
     const th = Math.tan((cam.fov * Math.PI) / 360);
-    this.world.clearCamera(cam.position, cam.near * Math.sqrt(1 + th * th * (1 + cam.aspect * cam.aspect)) + 0.04);
+    if (!this.flying) this.world.clearCamera(cam.position, cam.near * Math.sqrt(1 + th * th * (1 + cam.aspect * cam.aspect)) + 0.04);
     this.world.contain(cam.position, null, 0.5); // la cámara tampoco puede salir del muro (ni asomarse a lo que hay detrás)
   }
 
   // ------------------------------------------------------------------ miradores
+  /** Faros descubiertos (única fuente de verdad: marcador, letrero grande, número de recuerdo y audio salen de aquí). */
+  private foundCount = 0;
   private checkBeacons() {
     const p = this.player.pos;
-    let found = 0;
     for (const b of this.world.beacons) {
-      if (b.found) { found++; continue; }
+      if (b.found) continue;
       if (Math.hypot(b.pos.x - p.x, b.pos.z - p.z) < 7 && p.y > b.pos.y - 3 && p.y < b.pos.y + 8) {
-        b.found = true; found++;
+        b.found = true;
+        this.foundCount++; // el faro n-ésimo que se descubre (sea cual sea) da el recuerdo n
+        this.hud.found = this.foundCount;
         (b.mat.uniforms.uColor.value as THREE.Color).set(0.25, 0.9, 1.0);
         this.audio?.discover(); this.input.haptic("discover");
-        this.hud.found = found;
-        this.beginMemory(found, b.name);
+        this.beginMemory(this.foundCount, b.name);
+        return; // un recuerdo cada vez: el modo cambia a «memory» y esta función no vuelve a correr hasta que termine
       }
     }
-    this.hud.found = found;
   }
 
   // ------------------------------------------------------------------ historia: introducción, recuerdos, derrumbe y final
@@ -1047,7 +1083,7 @@ export class Engine {
     this.body.headWorld(this.tmpV);
     cam.position.set(this.tmpV.x - Math.sin(this.yaw) * 0.09, this.tmpV.y + 0.03, this.tmpV.z - Math.cos(this.yaw) * 0.09);
     cam.rotation.set(f.pitch, this.yaw, f.roll, "YXZ");
-    if (cam.fov !== 66) { cam.fov = 66; this.fov = 66; cam.updateProjectionMatrix(); this.updatePtScale(); }
+    if (Math.abs(cam.fov - f.fov) > 0.01) { cam.fov = f.fov; this.fov = f.fov; cam.updateProjectionMatrix(); this.updatePtScale(); }
     this.fx.setLids(f.eyes);
     this.post.p.defocus = f.defocus;
     if (t >= INTRO_DUR) this.endIntro();
@@ -1057,7 +1093,8 @@ export class Engine {
     this.post.p.defocus = 0;
     this.player.respawn(this.world.spawn, this.yaw);
     this.pitch = clamp(this.pitch, -0.3, 0.5);
-    this.fp = false; this.camDist = 0.7; // el juego se libera: la cámara se aleja suavemente a su sitio de siempre
+    // el juego se libera sin ningún corte: la cámara parte exactamente del ojo y se aleja con una curva suave hasta su sitio de siempre
+    this.fp = false; this.camDist = 3.9; this.handoff = 1;
     this.pivotY = 0;
     this.lastSafe.copy(this.world.spawn);
     this.setStory("play");
@@ -1067,7 +1104,8 @@ export class Engine {
   private beginMemory(n: number, name: string) {
     this.memN = n; this.memName = name;
     this.memFinal = n >= this.world.beacons.length;
-    this.fx.loadMemory(Math.min(n, MEMORIES.length) - 1);
+    if (this.memFinal) setTimeout(() => void this.prepFinale(), 2600); // con el recuerdo ya casi opaco
+    this.fx.loadMemory(Math.min(n, MEMORIES.length) - 1, this.world.beacons.length);
     this.audio?.memory();
     this.setStory("memory");
   }
@@ -1113,10 +1151,34 @@ export class Engine {
     // el pitido se vuelve regular: el mismo compás que tendrá la máquina
     this.beatT -= dt;
     if (this.beatT <= 0) { this.beatT += 1.05; this.audio?.beep(0.1 + 0.12 * u, 0.3); }
-    if (t >= DUR) this.enterFinale();
+    if (t >= DUR && !this.enteringFinale) { this.enteringFinale = true; void this.enterFinale(); }
   }
 
-  private enterFinale() {
+  /**
+   * La habitación del hospital (escena aparte, ~10 shaders, textura de cielo y mapa de sombras) NO existe durante la partida: se crea y se
+   * precompila cuando empieza el 12.º recuerdo (la pantalla ya está casi opaca y quedan ~25 s hasta el final), así no pesa en la carga
+   * ni en la memoria de quien nunca llega al final.
+   */
+  private prepFinale(): Promise<void> {
+    return (this.finalePrep ??= (async () => {
+      const fin = this.finale = new Finale(this.shadowsOn);
+      try { await this.renderer.compileAsync(fin.scene, this.camera); } catch { /* se compila en el primer frame */ }
+      if (this.disposed) return;
+      const cam = this.camera, pos = cam.position.clone(), rot = cam.rotation.clone(), fov = cam.fov;
+      this.renderer.setRenderTarget(this.post.sceneRT);
+      cam.position.copy(EYE); cam.rotation.set(0.1, YAW_FRONT, 0, "YXZ"); cam.updateMatrixWorld();
+      if (this.shadowsOn) { fin.sun.shadow.needsUpdate = true; this.renderer.shadowMap.needsUpdate = true; }
+      this.renderer.render(fin.scene, cam);
+      this.renderer.setRenderTarget(null);
+      cam.position.copy(pos); cam.rotation.copy(rot); cam.fov = fov; cam.updateMatrixWorld();
+    })());
+  }
+  private finalePrep: Promise<void> | null = null;
+  private enteringFinale = false;
+
+  private async enterFinale() {
+    await this.prepFinale(); // ya está lista (se preparó durante el recuerdo); si no, se prepara ahora
+    if (this.disposed) return;
     COLLAPSE.uColl.value.x = 0;
     this.rumble = 0;
     const cam = this.camera;
@@ -1152,8 +1214,14 @@ export class Engine {
     const roll = kf(t, [[14, 0], [19, -0.05], [26, -0.04], [33, 0]]);
     this.yaw = yaw; this.pitch = pitch;
     const cam = this.camera;
-    cam.position.set(EYE.x, EYE.y + Math.sin(t * 1.2) * 0.004, EYE.z);
+    // la cabeza gira alrededor del cuello, no del ojo: el ojo describe un arco corto (paralaje natural al mirar a un lado y a otro) y respira
     cam.rotation.set(pitch, yaw, roll, "YXZ");
+    if (!this.finPivot) {
+      const q0 = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.8, YAW_FRONT, 0, "YXZ"));
+      this.finPivot = EYE.clone().sub(new THREE.Vector3(0, 0.07, -0.11).applyQuaternion(q0));
+    }
+    cam.position.copy(this.finPivot).add(this.tmpV.set(0, 0.07, -0.11).applyQuaternion(cam.quaternion));
+    cam.position.y += Math.sin(t * 1.2) * 0.004;
     const fov = kf(t, [[33, 62], [52, 57]]);
     if (Math.abs(cam.fov - fov) > 0.02) { cam.fov = fov; cam.updateProjectionMatrix(); this.updatePtScale(); }
     cam.updateMatrixWorld();
@@ -1168,6 +1236,7 @@ export class Engine {
     if (t >= 57) { this.audio?.fadeOut(9); this.setStory("end"); this.endShown = false; }
   }
   private endShown = false;
+  private finPivot: THREE.Vector3 | null = null;
 
   /** Mide la apertura del espacio (calle ancha vs cañón de torres) con 8 consultas AABB baratas a ~6 Hz. */
   private probeSpace() {
@@ -1232,7 +1301,7 @@ export class Engine {
     h.speed = p.speed; h.height = p.pos.y;
     const fx = -Math.sin(this.yaw), fz = -Math.cos(this.yaw);
     h.heading = ((Math.atan2(fx, -fz) * 180) / Math.PI + 360) % 360;
-    h.mode = p.mode === "move" ? (p.onGround ? (p.crouching ? "agachado" : p.sprinting ? "sprint" : p.speed > 0.5 ? "carrera" : "quieto") : "aire") : p.mode === "wallrun" ? (p.wallClimb ? "trepa de pared" : "carrera en pared") : p.mode === "slide" ? "deslizamiento" : p.mode === "roll" ? "voltereta" : "trepa";
+    h.mode = this.flying ? "vuelo · pruebas" : p.mode === "move" ? (p.onGround ? (p.crouching ? "agachado" : p.sprinting ? "sprint" : p.speed > 0.5 ? "carrera" : "quieto") : "aire") : p.mode === "wallrun" ? (p.wallClimb ? "trepa de pared" : "carrera en pared") : p.mode === "slide" ? "deslizamiento" : p.mode === "roll" ? "voltereta" : "trepa";
     h.envName = ENVS[this.envIdx].name;
     h.fp = this.fp;
     this.hudFpsAcc += dt; this.hudFrames++;

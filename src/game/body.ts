@@ -159,12 +159,6 @@ export class Body {
     this.head.visible = false;
     this.scarf.visible = false;
   }
-  /** Mano derecha en mundo (para comprobar el encuadre en las pruebas). */
-  handWorld(out: THREE.Vector3, left = false) {
-    (left ? this.elL : this.elR).updateWorldMatrix(true, false);
-    return out.set(0, -0.31, 0).applyMatrix4((left ? this.elL : this.elR).matrixWorld);
-  }
-
   /** Posición del ojo (cabeza) en mundo, para la cámara en primera persona. */
   headWorld(out: THREE.Vector3) {
     this.head.updateWorldMatrix(true, false);
