@@ -4,6 +4,8 @@
  *   · es la inferior apoyada en y = 0 (mira hacia abajo; ya no existe suelo bajo la huella),
  *   · está cubierta (la losa de 1 mm justo fuera de la cara está ocupada por otras cajas sólidas del MISMO chunk, solas o en unión),
  *   · otra cara COPLANAR con la misma normal y del mismo chunk la contiene entera (evita z-fighting entre ambas).
+ * Además, una cara PARCIALMENTE tapada ya no se dibuja entera: `cuts` guarda, por cara, los rectángulos que la tapan (otras cajas apoyadas encima o pegadas,
+ * o una cara coplanar de menor índice) y `faceCells` devuelve solo los trozos que se ven (losas apiladas, casetas sobre azoteas, bloques pegados…).
  * Las cajas con las 6 caras descartadas desaparecen (equivale a la poda anterior). Solo se usan cajas del mismo chunk:
  * comparten malla, visibilidad, material y pase de sombras, así que una cara y quien la tapa se dibujan siempre juntas.
  *
@@ -17,7 +19,7 @@ const T = 1e-4; // tolerancia de unión entre cajas contiguas (0.1 mm)
 const D = 1e-3; // espesor de la losa exterior que debe estar ocupada (1 mm)
 
 /** ¿La cara (eje a, signo s) de la caja i está cubierta? Devuelve -1 no, -2 cubierta por unión, j>=0 cubierta íntegra por la caja j. */
-export function faceCover(i: number, a: number, s: number, cand: number[], mn: Float64Array, mx: Float64Array, rects: number[]): number {
+function faceCover(i: number, a: number, s: number, cand: number[], mn: Float64Array, mx: Float64Array, rects: number[]): number {
   const u = (a + 1) % 3, v = (a + 2) % 3;
   const p = s > 0 ? mx[i * 3 + a] : mn[i * 3 + a];
   const u0 = mn[i * 3 + u], u1 = mx[i * 3 + u], v0 = mn[i * 3 + v], v1 = mx[i * 3 + v];
@@ -59,10 +61,64 @@ export function faceCover(i: number, a: number, s: number, cand: number[], mn: F
 }
 
 
-export function maskFaces<I extends BoxInst>(solid: Map<number, I[]>): { map: Map<number, { list: I[]; mask: Uint8Array }>; report: FaceReport } {
+const O = 5e-4; // los recortes se encogen 0,5 mm: la cara visible se mete medio milímetro bajo lo que la tapa y nunca queda una rendija
+
+/**
+ * Trozos visibles de una cara (u0..u1 × v0..v1) tras quitar los rectángulos `cuts` y el hueco `hole` (anuncio). Se calcula sobre la rejilla de
+ * coordenadas y se fusionan las celdas en pocos rectángulos; donde dos trozos visibles se tocan se solapan 1 mm (son la MISMA cara, con atributos
+ * idénticos: el solape se ve igual y no puede quedar ninguna rendija). Devuelve [u0,u1,v0,v1, …]; vacío = no se ve nada.
+ */
+export function faceCells(u0: number, u1: number, v0: number, v1: number, cuts: number[] | undefined, hole?: number[]): number[] {
+  const us = [u0, u1], vs = [v0, v1];
+  const add = (r: ArrayLike<number>, k: number) => {
+    for (const x of [r[k], r[k + 1]]) if (x > u0 && x < u1) us.push(x);
+    for (const y of [r[k + 2], r[k + 3]]) if (y > v0 && y < v1) vs.push(y);
+  };
+  if (cuts) for (let k = 0; k < cuts.length; k += 4) add(cuts, k);
+  if (hole) add(hole, 0);
+  us.sort((a, b) => a - b); vs.sort((a, b) => a - b);
+  const U = us.filter((x, i) => i === 0 || x - us[i - 1] > 1e-9), V = vs.filter((x, i) => i === 0 || x - vs[i - 1] > 1e-9);
+  const nu = U.length - 1, nv = V.length - 1;
+  const vis = new Uint8Array(nu * nv); // 1 = visible y sin asignar; 2 = asignada
+  let any = false;
+  for (let i = 0; i < nu; i++) {
+    const um = (U[i] + U[i + 1]) / 2;
+    for (let j = 0; j < nv; j++) {
+      const vm = (V[j] + V[j + 1]) / 2;
+      if (hole && um > hole[0] && um < hole[1] && vm > hole[2] && vm < hole[3]) continue;
+      let covered = false;
+      if (cuts) for (let k = 0; k < cuts.length; k += 4) if (um > cuts[k] && um < cuts[k + 1] && vm > cuts[k + 2] && vm < cuts[k + 3]) { covered = true; break; }
+      if (!covered) { vis[i * nv + j] = 1; any = true; }
+    }
+  }
+  if (!any) return [];
+  const E = 1e-3, out: number[] = [];
+  const ok = (i: number, j: number) => i >= 0 && i < nu && j >= 0 && j < nv && vis[i * nv + j] !== 0;
+  for (let j = 0; j < nv; j++) for (let i = 0; i < nu; i++) {
+    if (vis[i * nv + j] !== 1) continue;
+    let i1 = i; while (i1 + 1 < nu && vis[(i1 + 1) * nv + j] === 1) i1++;
+    let j1 = j;
+    for (;;) { let full = j1 + 1 < nv; if (full) for (let q = i; q <= i1; q++) if (vis[q * nv + j1 + 1] !== 1) { full = false; break; } if (!full) break; j1++; }
+    for (let q = i; q <= i1; q++) for (let r = j; r <= j1; r++) vis[q * nv + r] = 2;
+    out.push(i, i1, j, j1);
+  }
+  const res: number[] = [];
+  for (let k = 0; k < out.length; k += 4) {
+    const i0 = out[k], i1 = out[k + 1], j0 = out[k + 2], j1 = out[k + 3];
+    let a = U[i0], b = U[i1 + 1], c = V[j0], d = V[j1 + 1];
+    let l = false, r = false, lo = false, hi = false;
+    for (let q = j0; q <= j1; q++) { if (ok(i0 - 1, q)) l = true; if (ok(i1 + 1, q)) r = true; }
+    for (let q = i0; q <= i1; q++) { if (ok(q, j0 - 1)) lo = true; if (ok(q, j1 + 1)) hi = true; }
+    if (l) a -= E; if (r) b += E; if (lo) c -= E; if (hi) d += E;
+    res.push(a, b, c, d);
+  }
+  return res;
+}
+
+export function maskFaces<I extends BoxInst>(solid: Map<number, I[]>): { map: Map<number, { list: I[]; mask: Uint8Array; cuts: Map<number, number[]> }>; report: FaceReport } {
   const t0 = performance.now();
   const rep: FaceReport = { boxes: 0, kept: 0, facesTotal: 0, facesKept: 0, coveredFaces: 0, groundBottoms: 0, coplanarDropped: 0, ms: 0 };
-  const out = new Map<number, { list: I[]; mask: Uint8Array }>();
+  const out = new Map<number, { list: I[]; mask: Uint8Array; cuts: Map<number, number[]> }>();
   const rects: number[] = [];
   solid.forEach((list, key) => {
     const n = list.length;
@@ -86,6 +142,7 @@ export function maskFaces<I extends BoxInst>(solid: Map<number, I[]>): { map: Ma
     const dead = new Uint8Array(n);
     const cand: number[] = [];
     const keepList: I[] = [], keepMask: number[] = [];
+    const cuts = new Map<number, number[]>(); // clave: índice en keepList × 6 + cara
     // 1ª pasada: cajas enterradas y duplicadas exactas (la más antigua manda)
     for (let i = 0; i < n; i++) if (mx[i * 3 + 1] <= 0) dead[i] = 1;
     const candOf = (i: number) => {
@@ -118,34 +175,36 @@ export function maskFaces<I extends BoxInst>(solid: Map<number, I[]>): { map: Ma
       if (dead[i]) continue;
       candOf(i);
       let m = 0, kept = 0;
+      const pend = new Map<number, number[]>();
       for (let fi = 0; fi < 6; fi++) {
         rep.facesTotal++;
         const a = FACE_A[fi], s = FACE_S[fi];
         if (a === 1 && s < 0 && mn[i * 3 + 1] <= T) { m |= 1 << fi; rep.groundBottoms++; continue; }
         if (faceCover(i, a, s, cand, mn, mx, rects) !== -1) { m |= 1 << fi; rep.coveredFaces++; continue; }
-        // cara coplanar contenida en otra (misma normal): se conserva la mayor (a igual tamaño, la de menor índice)
+        // partes de la cara que otra caja tapa (apoyada encima o pegada) o que otra cara COPLANAR de menor índice ya dibuja (nunca dos superficies en el mismo plano)
         const u = (a + 1) % 3, v = (a + 2) % 3;
         const p = s > 0 ? mx[i * 3 + a] : mn[i * 3 + a];
         const u0 = mn[i * 3 + u], u1 = mx[i * 3 + u], v0 = mn[i * 3 + v], v1 = mx[i * 3 + v];
-        let drop = false;
+        const cr: number[] = [];
         for (const j of cand) {
-          const pj = s > 0 ? mx[j * 3 + a] : mn[j * 3 + a];
-          if (Math.abs(pj - p) > T) continue;
-          const ju0 = mn[j * 3 + u], ju1 = mx[j * 3 + u], jv0 = mn[j * 3 + v], jv1 = mx[j * 3 + v];
-          if (ju0 <= u0 + T && ju1 >= u1 - T && jv0 <= v0 + T && jv1 >= v1 - T) {
-            const equal = Math.abs((ju1 - ju0) - (u1 - u0)) < 2 * T && Math.abs((jv1 - jv0) - (v1 - v0)) < 2 * T;
-            if (!equal || j < i) { drop = true; break; }
-          }
+          const occ = s > 0 ? mn[j * 3 + a] <= p + T && mx[j * 3 + a] >= p + D : mx[j * 3 + a] >= p - T && mn[j * 3 + a] <= p - D;
+          const cop = !occ && j < i && Math.abs((s > 0 ? mx[j * 3 + a] : mn[j * 3 + a]) - p) <= T;
+          if (!occ && !cop) continue;
+          const c0 = Math.max(mn[j * 3 + u] + O, u0), c1 = Math.min(mx[j * 3 + u] - O, u1), d0 = Math.max(mn[j * 3 + v] + O, v0), d1 = Math.min(mx[j * 3 + v] - O, v1);
+          if (c1 > c0 && d1 > d0) cr.push(c0, c1, d0, d1);
         }
-        if (drop) { m |= 1 << fi; rep.coplanarDropped++; continue; }
+        if (cr.length) {
+          if (faceCells(u0, u1, v0, v1, cr).length === 0) { m |= 1 << fi; rep.coplanarDropped++; continue; }
+          pend.set(fi, cr);
+        }
         kept++;
       }
       rep.facesKept += kept;
-      if (kept > 0) { keepList.push(list[i]); keepMask.push(m); }
+      if (kept > 0) { pend.forEach((cr, fi) => cuts.set(keepList.length * 6 + fi, cr)); keepList.push(list[i]); keepMask.push(m); }
     }
     rep.kept += keepList.length;
     mask.set(keepMask);
-    out.set(key, { list: keepList, mask: mask.subarray(0, keepList.length) });
+    out.set(key, { list: keepList, mask: mask.subarray(0, keepList.length), cuts });
   });
   rep.ms = performance.now() - t0;
   return { map: out, report: rep };

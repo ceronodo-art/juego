@@ -34,6 +34,8 @@ export class Body {
   private tgt: Pose;
   private yaw = 0;
   private breath = 0;
+  private chest!: THREE.Mesh;
+  private stripe!: THREE.Mesh;
   private collar!: THREE.Mesh;
   private knot!: THREE.Mesh;
   private tails: Tail[] = [];
@@ -44,6 +46,13 @@ export class Body {
   private spC = new Float32Array(24 * 3); // centros de las esferas de colisión del cuerpo (mundo)
   private spR = new Float32Array(24);
   private spN = 0;
+  // primera persona: piezas que se ocultan si quedarían pegadas al ojo, y puntos de apoyo contra el suelo
+  private fpParts: FpPart[] = [];
+  private fpOn = false;
+  private fpHid = false;
+  private fpShaped = false;
+  private ground: GroundPt[] = [];
+  private gv = new THREE.Vector3();
 
   constructor() {
     const jacket = new THREE.MeshStandardMaterial({ color: 0x2c3238, roughness: 0.75 });
@@ -70,8 +79,8 @@ export class Body {
     this.root.add(this.hips);
     const pelvis = bx(0.33, 0.2, 0.2, pants); this.hips.add(pelvis);
     this.torso.position.y = 0.08; this.hips.add(this.torso);
-    const chest = cap(0.16, 0.26, jacket); chest.scale.set(1.18, 1, 0.82); chest.position.y = 0.28; this.torso.add(chest);
-    const stripe = bx(0.4, 0.05, 0.24, accent); stripe.position.y = 0.4; this.torso.add(stripe);
+    const chest = cap(0.16, 0.26, jacket); chest.scale.set(1.18, 1, 0.82); chest.position.y = 0.28; this.torso.add(chest); this.chest = chest;
+    const stripe = bx(0.4, 0.05, 0.24, accent); stripe.position.y = 0.4; this.torso.add(stripe); this.stripe = stripe;
     const pack = bx(0.28, 0.4, 0.15, pants); pack.position.set(0, 0.3, -0.17); this.torso.add(pack);
     const packA = bx(0.2, 0.06, 0.16, accent); packA.position.set(0, 0.46, -0.17); this.torso.add(packA);
     const neck = cap(0.045, 0.06, skin); neck.position.y = 0.58; this.torso.add(neck);
@@ -117,6 +126,24 @@ export class Body {
     for (const t of this.tails) this.scarf.add(t.mesh);
     this.cur = this.idlePose();
     this.tgt = this.idlePose();
+
+    // piezas que pueden quedar cerca del ojo (la cabeza, el cuello de tela y la bufanda ya se ocultan enteros en 1ª persona)
+    this.root.traverse((o) => {
+      const m = o as THREE.Mesh;
+      if (!m.isMesh) return;
+      for (let a: THREE.Object3D | null = m; a; a = a.parent) if (a === this.head) return;
+      if (m === this.collar || m === this.knot) return;
+      m.geometry.computeBoundingSphere();
+      this.fpParts.push({ mesh: m, pos: m.geometry.attributes.position.array as Float32Array, sph: m.geometry.boundingSphere!, near: false, far: m === this.stripe ? 0.5 : 0 });
+    });
+    // puntos del cuerpo que no deben hundirse en el suelo (objeto, x, y, z, radio)
+    const gp = (o: THREE.Object3D, x: number, y: number, z: number, r: number) => this.ground.push({ o, x, y, z, r });
+    gp(this.hips, 0, 0, 0, 0.1); gp(this.torso, 0, 0.28, 0, 0.17); gp(this.torso, 0, 0.14, -0.245, 0); gp(this.torso, 0, 0.46, -0.245, 0);
+    gp(this.head, 0, 0.08, 0, 0.12);
+    for (const [hp, kn, an, el, sh] of [[this.hpL, this.knL, this.anL, this.elL, this.shL], [this.hpR, this.knR, this.anR, this.elR, this.shR]]) {
+      gp(hp, 0, -0.23, 0, 0.088); gp(kn, 0, -0.23, 0, 0.07); gp(sh, 0, -0.16, 0, 0.058); gp(el, 0, -0.31, 0, 0.06);
+      for (const sx of [-0.0575, 0.0575]) { gp(an, sx, -0.09, 0.215, 0); gp(an, sx, -0.09, -0.075, 0); } // suela: las cuatro esquinas
+    }
   }
 
   private idlePose(): Pose {
@@ -161,16 +188,74 @@ export class Body {
     this.root.position.copy(pos);
     this.root.rotation.y = this.yaw;
     this.applyJoints();
+    this.groundClamp(); // sentado / en cuclillas: nada (pies incluidos) por debajo del suelo
     this.head.rotation.set(0, 0, 0);
+    this.fpOn = true;
     this.head.visible = false;
     this.scarf.visible = false; this.collar.visible = false; this.knot.visible = false;
     this.scarfInit = true; // al soltarse la cinemática la bufanda nace colgando de su sitio (sin saltos desde donde se quedó)
   }
-  /** Posición del ojo (cabeza) en mundo, para la cámara en primera persona. */
+  /** Posición de los ojos en mundo (a la altura de la visera y por delante del cuello, como los de una persona), para la cámara en primera persona. */
   headWorld(out: THREE.Vector3) {
     this.head.updateWorldMatrix(true, false);
-    out.set(0, 0.1, 0).applyMatrix4(this.head.matrixWorld);
+    out.set(0, 0.09, 0.085).applyMatrix4(this.head.matrixWorld);
     return out;
+  }
+
+  /**
+   * Evita que el cuerpo se hunda en el suelo: calcula el punto más bajo (con su radio) y, si queda por debajo de la raíz (el suelo), sube las caderas
+   * lo justo. Se usa donde el cuerpo está en el suelo (cinemática inicial, deslizamiento) para que pies, espalda y manos se apoyen, no se entierren.
+   */
+  private groundClamp() {
+    this.root.updateMatrixWorld(true);
+    let low = Infinity;
+    for (const g of this.ground) { const y = this.gv.set(g.x, g.y, g.z).applyMatrix4(g.o.matrixWorld).y - g.r; if (y < low) low = y; }
+    const lift = this.root.position.y - low;
+    if (lift > 0) { this.hips.position.y += lift; this.root.updateMatrixWorld(true); }
+  }
+
+  /**
+   * Primera persona: oculta las piezas del cuerpo que quedarían a menos de `HIDE` m del ojo (pegadas a la lente o con la cámara dentro: se verían
+   * enormes o cortadas por el plano cercano). Con histéresis para que no parpadeen. Se llama con la posición FINAL de la cámara, cada frame.
+   */
+  fpClear(eye: THREE.Vector3, hide: number) {
+    this.fpShape(this.fpOn);
+    if (!this.fpOn) { this.fpRestore(); return; }
+    this.root.updateMatrixWorld(true);
+    const HIDE = hide, ex = eye.x, ey = eye.y, ez = eye.z;
+    this.fpHid = true;
+    for (const f of this.fpParts) {
+      const e = f.mesh.matrixWorld.elements, c = f.sph.center;
+      const cx = e[0] * c.x + e[4] * c.y + e[8] * c.z + e[12], cy = e[1] * c.x + e[5] * c.y + e[9] * c.z + e[13], cz = e[2] * c.x + e[6] * c.y + e[10] * c.z + e[14];
+      const sc = Math.max(Math.hypot(e[0], e[1], e[2]), Math.hypot(e[4], e[5], e[6]), Math.hypot(e[8], e[9], e[10]));
+      const lim = Math.max(f.far, HIDE) + (f.near ? 0.05 : 0);
+      let near = false;
+      if (Math.hypot(cx - ex, cy - ey, cz - ez) - f.sph.radius * sc < lim) {
+        const v = f.pos, l2 = lim * lim;
+        for (let i = 0; i < v.length; i += 3) {
+          const x = v[i], y = v[i + 1], z = v[i + 2];
+          const dx = e[0] * x + e[4] * y + e[8] * z + e[12] - ex, dy = e[1] * x + e[5] * y + e[9] * z + e[13] - ey, dz = e[2] * x + e[6] * y + e[10] * z + e[14] - ez;
+          if (dx * dx + dy * dy + dz * dz < l2) { near = true; break; }
+        }
+      }
+      f.near = near; f.mesh.visible = !near;
+    }
+  }
+  /**
+   * El ojo queda ~0,2 m sobre la parte alta del pecho: con el plano cercano de la cámara (0,15 m) se vería enorme y cortado al mirar hacia abajo.
+   * En primera persona el pecho se ve como lo vería una persona: algo más bajo y estrecho (la parte alta, que el ojo nunca ve bien, no existe),
+   * con la franja naranja sobre él. En tercera persona vuelve a su forma de siempre.
+   */
+  private fpShape(on: boolean) {
+    if (on === this.fpShaped) return;
+    this.fpShaped = on;
+    if (on) { this.chest.scale.set(1.18 * 0.92, 0.7, 0.82 * 0.92); this.chest.position.y = -0.01 + 0.29 * 0.7; this.stripe.position.y = 0.285; this.stripe.scale.set(1, 1, 1.2); }
+    else { this.chest.scale.set(1.18, 1, 0.82); this.chest.position.y = 0.28; this.stripe.position.y = 0.4; this.stripe.scale.set(1, 1, 1); }
+  }
+  private fpRestore() {
+    if (!this.fpHid) return;
+    this.fpHid = false;
+    for (const f of this.fpParts) { f.mesh.visible = true; f.near = false; }
   }
 
   update(dt: number, p: Player, camYaw: number, camPitch: number, fp: boolean, time: number) {
@@ -295,6 +380,8 @@ export class Body {
     this.root.position.copy(p.pos);
     this.root.rotation.y = this.yaw;
     this.applyJoints();
+    if (p.mode === "slide") this.groundClamp();
+    this.fpOn = fp;
 
     // cabeza mira hacia donde mira la cámara
     const dy = clamp(wrapPi(camYaw + Math.PI - this.yaw), -1.0, 1.0);
@@ -469,6 +556,9 @@ export class Body {
   }
 }
 
+/** `far`: distancia mínima propia (m) de las piezas anchas y muy llamativas (la franja naranja del pecho), que de cerca se verían como una losa. */
+interface FpPart { mesh: THREE.Mesh; pos: Float32Array; sph: THREE.Sphere; near: boolean; far: number }
+interface GroundPt { o: THREE.Object3D; x: number; y: number; z: number; r: number }
 interface Tail {
   n: number; seg: number; w0: number; w1: number; ax: number; ay: number; az: number; ph: number;
   x: Float32Array; y: Float32Array; z: Float32Array; px: Float32Array; py: Float32Array; pz: Float32Array;

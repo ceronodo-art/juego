@@ -1022,7 +1022,7 @@ export class Engine {
       this.body.headWorld(this.tmpV);
       this.bob += dt * p.speed * 1.25;
       const bobY = p.onGround && p.mode === "move" ? Math.sin(this.bob * 2) * 0.012 * clamp(p.speed / 6, 0, 1.4) : 0;
-      cam.position.set(this.tmpV.x - Math.sin(this.yaw) * 0.09, this.tmpV.y + 0.03 + bobY - this.dip * 0.25, this.tmpV.z - Math.cos(this.yaw) * 0.09);
+      cam.position.set(this.tmpV.x, this.tmpV.y + bobY - this.dip * 0.25, this.tmpV.z);
     } else {
       const px = p.pos.x, pz = p.pos.z, py = this.pivotY;
       const desired = (3.9 + clamp(p.speed, 0, 10) * 0.1) * this.zoom;
@@ -1041,12 +1041,13 @@ export class Engine {
       this.handoff = Math.max(0, this.handoff - dt / 2.6);
       const w = sm01(this.handoff);
       this.body.headWorld(this.tmpV);
-      cam.position.lerp(this.tmpV2.set(this.tmpV.x - Math.sin(this.yaw) * 0.09, this.tmpV.y + 0.03, this.tmpV.z - Math.cos(this.yaw) * 0.09), w);
+      cam.position.lerp(this.tmpV2.copy(this.tmpV), w);
     }
     // el near plane nunca puede cortar un muro (se vería el interior hueco): esfera de seguridad = esquina del near plane + margen
     const th = Math.tan((cam.fov * Math.PI) / 360);
     if (!this.flying) this.world.clearCamera(cam.position, cam.near * Math.sqrt(1 + th * th * (1 + cam.aspect * cam.aspect)) + 0.04);
     this.world.contain(cam.position, null, 0.5); // la cámara tampoco puede salir del muro (ni asomarse a lo que hay detrás)
+    this.body.fpClear(cam.position, this.fpHide(cam)); // 1ª persona: lo que quede pegado al ojo no se dibuja (ni enorme ni cortado por el plano cercano)
   }
 
   // ------------------------------------------------------------------ miradores
@@ -1082,14 +1083,20 @@ export class Engine {
     this.yaw = this.baseYaw + f.yaw; this.pitch = f.pitch;
     const cam = this.camera;
     this.body.headWorld(this.tmpV);
-    cam.position.set(this.tmpV.x - Math.sin(this.yaw) * 0.09, this.tmpV.y + 0.03, this.tmpV.z - Math.cos(this.yaw) * 0.09);
+    cam.position.copy(this.tmpV);
     cam.rotation.set(f.pitch, this.yaw, f.roll, "YXZ");
     if (Math.abs(cam.fov - f.fov) > 0.0005) { cam.fov = f.fov; this.fov = f.fov; cam.updateProjectionMatrix(); this.updatePtScale(); }
+    this.body.fpClear(cam.position, this.fpHide(cam));
     this.fx.setLids(f.eyes);
     this.post.p.defocus = f.defocus;
     this.post.p.vig = f.vig; // visión de túnel al despertar: se abre sola
     this.hush = f.hush;      // el sonido de la calle llega amortiguado y se despeja
     if (t >= INTRO_DUR) this.endIntro();
+  }
+  /** Distancia (m) bajo la cual una pieza del cuerpo tocaría el plano cercano en las esquinas de la pantalla: más cerca que esto no se dibuja. */
+  private fpHide(cam: THREE.PerspectiveCamera) {
+    const th = Math.tan((cam.fov * Math.PI) / 360);
+    return cam.near * Math.sqrt(1 + th * th * (1 + cam.aspect * cam.aspect)) + 0.015;
   }
   private endIntro() {
     this.fx.setLids(null);

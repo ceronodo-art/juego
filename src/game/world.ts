@@ -4,7 +4,7 @@ import { MAP_HALF, WALL_IN, PITCH, BLOCKS, makeConcrete, makeFoliage, makeBeamMa
 import { withAtmos, collapseHook } from "./atmosphere";
 import { layoutSigns, buildSignMesh, signBox, type Placed } from "./story";
 import { makeTraffic, makeLampGlow } from "./cityfx";
-import { maskFaces } from "./faces";
+import { maskFaces, faceCells } from "./faces";
 
 type RGB = [number, number, number];
 interface Inst { x: number; y: number; z: number; sx: number; sy: number; sz: number; r: number; g: number; b: number; st: number }
@@ -12,7 +12,7 @@ interface Inst { x: number; y: number; z: number; sx: number; sy: number; sz: nu
 interface Roof { x0: number; z0: number; x1: number; z1: number; h: number; big: boolean; c: RGB }
 interface BoxOpts { c?: RGB; st?: number; col?: boolean; em?: boolean; det?: boolean; pc?: boolean }
 /** Hueco en una cara de caja (la cara de la torre desaparece detrás de un anuncio): coordenadas absolutas en los ejes (u, w) de la cara. */
-interface Hole { f: number; u0: number; u1: number; w0: number; w1: number; cells: number[] }
+interface Hole { f: number; u0: number; u1: number; w0: number; w1: number }
 interface Rect { x0: number; x1: number; z0: number; z1: number; cx: number; cz: number; w: number; d: number }
 type Rng = () => number;
 
@@ -140,24 +140,6 @@ const rr = (rng: Rng, a: number, b: number) => a + (b - a) * rng();
 // ---------------------------------------------------------------- caras de caja (mismo orden de bits que faces.ts: +Y, +X, −X, +Z, −Z, −Y)
 const FA = [1, 0, 0, 2, 2, 1], FS = [1, 1, -1, 1, -1, -1];
 const CU = [0, 1, 1, 0], CV = [0, 0, 1, 1];
-
-/**
- * Descompone la cara `h.f` de la caja `o` en la rejilla 3×3 que deja `h` como celda central y devuelve las 8 celdas laterales (u0,u1,w0,w1).
- * Rejilla completa (no 4 tiras): no hay uniones en T, así que los bordes de las celdas son estancos (sin grietas de un píxel).
- */
-function holeCells(o: Inst, h: Hole): number[] {
-  const a = FA[h.f], u = (a + 1) % 3, w = (a + 2) % 3;
-  const c = [o.x, o.y, o.z], z = [o.sx, o.sy, o.sz];
-  const mnu = c[u] - z[u] / 2, mxu = c[u] + z[u] / 2, mnw = c[w] - z[w] / 2, mxw = c[w] + z[w] / 2;
-  const u0 = Math.max(h.u0, mnu), u1 = Math.min(h.u1, mxu), w0 = Math.max(h.w0, mnw), w1 = Math.min(h.w1, mxw);
-  if (u1 - u0 < 1e-6 || w1 - w0 < 1e-6) return [];
-  const us = [mnu, u0, u1, mxu], ws = [mnw, w0, w1, mxw], out: number[] = [];
-  for (let j = 0; j < 3; j++) for (let i = 0; i < 3; i++) {
-    if (i === 1 && j === 1) continue;
-    if (us[i + 1] - us[i] > 1e-6 && ws[j + 1] - ws[j] > 1e-6) out.push(us[i], us[i + 1], ws[j], ws[j + 1]);
-  }
-  return out;
-}
 
 /** Escritor de caras con el formato de vértice de la malla de hormigón (posición, normal, aLoc, aSize, color). Cada cara puede ser un subrectángulo de la caja. */
 class FaceBuf {
@@ -1088,18 +1070,21 @@ export class World {
     const UDIR: [number, number][] = [[1, 0], [-1, 0], [0, -1], [0, 1]]; // sentido del eje horizontal del cartel (u) en (x, z)
     list.slice(0, 22).forEach((s, i) => {
       const face = Math.floor(rng() * 4);
-      const y = s.H * rr(rng, 0.35, 0.7);
+      const u01 = rng();
       const o = s.inst;
       if (!o) return;
+      // el rótulo cabe SIEMPRE dentro de la fachada (mantiene su proporción 2:1) y su banda de altura queda bajo el voladizo de 0,58·H:
+      // ni asoma al vacío por el lado, ni lo cruza una losa, ni deja una cara entera de edificio escondida detrás compitiendo con él
+      const k = Math.min(1, ((face < 2 ? s.w : s.d) - 4) / SW), sw = SW * k, sh = SH * k;
+      const y = s.H * 0.35 + (s.H * 0.58 - 0.6 - sh / 2 - s.H * 0.35) * u01;
       // El cartel va EXACTAMENTE sobre el plano de la fachada y a la fachada se le quita el trozo que queda detrás (agujero):
       // no hay dos superficies coplanares ni casi coplanares compitiendo (sin z-fighting a ninguna distancia).
       const alongX = face < 2; // el cartel se extiende en x (caras ±Z) o en z (caras ±X)
       const cu = alongX ? s.cx : s.cz;
       const plane = face === 0 ? o.z + o.sz / 2 : face === 1 ? o.z - o.sz / 2 : face === 2 ? o.x + o.sx / 2 : o.x - o.sx / 2;
-      const hu0 = cu - SW / 2, hu1 = cu + SW / 2, hy0 = y - SH / 2, hy1 = y + SH / 2;
+      const hu0 = cu - sw / 2, hu1 = cu + sw / 2, hy0 = y - sh / 2, hy1 = y + sh / 2;
       // (u, w) de la cara: ±Z → u = x, w = y; ±X → u = y, w = z
-      const hole: Hole = alongX ? { f: FACE[face], u0: hu0, u1: hu1, w0: hy0, w1: hy1, cells: [] } : { f: FACE[face], u0: hy0, u1: hy1, w0: hu0, w1: hu1, cells: [] };
-      hole.cells = holeCells(o, hole);
+      const hole: Hole = alongX ? { f: FACE[face], u0: hu0, u1: hu1, w0: hy0, w1: hy1 } : { f: FACE[face], u0: hy0, u1: hy1, w0: hu0, w1: hu1 };
       (this.holes.get(o) ?? this.holes.set(o, []).get(o)!).push(hole);
       // malla del cartel: cuatro vértices en coordenadas de mundo (idénticos bit a bit a los de las celdas vecinas), sin matriz
       const ud = UDIR[face];
@@ -1255,28 +1240,30 @@ export class World {
   ground!: THREE.Mesh;
 
   /** Malla de un chunk con SOLO las caras visibles (máscara de maskFaces): 4 vértices por cara, atributos por vértice. Las caras con anuncio llevan agujero. */
-  private solidGeometry(list: Inst[], mask: Uint8Array, useHoles = true): { geo: THREE.BufferGeometry; faces: number } {
+  private solidGeometry(list: Inst[], mask: Uint8Array, cuts: Map<number, number[]> | null, useHoles = true): { geo: THREE.BufferGeometry; faces: number } {
     const holes = useHoles && this.holes.size ? this.holes : null;
-    const holeOf = (o: Inst, f: number): Hole | null => {
-      const hs = holes?.get(o);
-      if (!hs) return null;
-      for (const h of hs) if (h.f === f && h.cells.length) return h;
-      return null;
-    };
+    // trozos visibles de cada cara: la cara entera, o lo que queda al quitar lo que tapan otras cajas (cuts) y el agujero del anuncio
+    const WHOLE: number[] = [];
+    const plan: (number[] | null)[] = [];
     let nf = 0;
     for (let i = 0; i < list.length; i++) for (let f = 0; f < 6; f++) {
-      if ((mask[i] >> f) & 1) continue;
-      const h = holes ? holeOf(list[i], f) : null;
-      nf += h ? h.cells.length / 4 : 1;
+      if ((mask[i] >> f) & 1) { plan.push(null); continue; }
+      const o = list[i], cu = cuts?.get(i * 6 + f);
+      let hole: number[] | undefined;
+      const hs = holes?.get(o);
+      if (hs) for (const h of hs) if (h.f === f) { hole = [h.u0, h.u1, h.w0, h.w1]; break; }
+      if (!cu && !hole) { plan.push(WHOLE); nf++; continue; }
+      const a = FA[f], u = (a + 1) % 3, w = (a + 2) % 3, c = [o.x, o.y, o.z], z = [o.sx, o.sy, o.sz];
+      const cells = faceCells(c[u] - z[u] / 2, c[u] + z[u] / 2, c[w] - z[w] / 2, c[w] + z[w] / 2, cu, hole);
+      plan.push(cells); nf += cells.length / 4;
     }
     const buf = new FaceBuf(nf);
     for (let i = 0; i < list.length; i++) {
-      const o = list[i];
       for (let f = 0; f < 6; f++) {
-        if ((mask[i] >> f) & 1) continue;
-        const h = holes ? holeOf(o, f) : null;
-        if (h) for (let k = 0; k < h.cells.length; k += 4) buf.emit(o, f, h.cells[k], h.cells[k + 1], h.cells[k + 2], h.cells[k + 3]);
-        else buf.emit(o, f);
+        const cells = plan[i * 6 + f];
+        if (!cells) continue;
+        if (cells === WHOLE) buf.emit(list[i], f);
+        else for (let k = 0; k < cells.length; k += 4) buf.emit(list[i], f, cells[k], cells[k + 1], cells[k + 2], cells[k + 3]);
       }
     }
     return { geo: buf.geometry(), faces: nf };
@@ -1426,7 +1413,7 @@ export class World {
       const cx = CH_ORG + (ix + 0.5) * CH, cz = CH_ORG + (iz + 0.5) * CH;
       const ch: Chunk = { cx, cz, solid: null, foli: null, det: null, lines: null, lod: 0 };
       if (sm && sm.list.length) {
-        const { geo, faces } = this.solidGeometry(sm.list, sm.mask);
+        const { geo, faces } = this.solidGeometry(sm.list, sm.mask, sm.cuts);
         if (faces > 0) {
           const m = new THREE.Mesh(geo, this.matS0);
           m.matrixAutoUpdate = false; m.castShadow = this.shadows; m.receiveShadow = true;
@@ -1452,7 +1439,7 @@ export class World {
     wg.setAttribute("aStyle", new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
     const w1 = new THREE.InstancedMesh(wg, this.matC1, 1);
     w1.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array([1, 1, 1]), 3);
-    const sg = this.solidGeometry([{ x: 0, y: -80, z: 0, sx: 0.01, sy: 0.01, sz: 0.01, r: 1, g: 1, b: 1, st: 0 }], new Uint8Array([0]));
+    const sg = this.solidGeometry([{ x: 0, y: -80, z: 0, sx: 0.01, sy: 0.01, sz: 0.01, r: 1, g: 1, b: 1, st: 0 }], new Uint8Array([0]), null);
     const w2 = new THREE.Mesh(sg.geo, this.matS1);
     for (const w of [w1, w2]) { w.position.set(0, -80, 0); w.frustumCulled = false; this.group.add(w); this.warm.push(w); }
   }
@@ -1528,11 +1515,11 @@ export class World {
     const list: Inst[] = [], mask: number[] = [];
     this.holes.forEach((hs, o) => {
       let m = 0x3f;
-      for (const h of hs) if (h.cells.length) m &= ~(1 << h.f);
+      for (const h of hs) m &= ~(1 << h.f);
       if (m !== 0x3f) { list.push(o); mask.push(m); }
     });
     if (!list.length) return;
-    const { geo } = this.solidGeometry(list, Uint8Array.from(mask), false);
+    const { geo } = this.solidGeometry(list, Uint8Array.from(mask), null, false);
     const mat = new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false });
     const m = new THREE.Mesh(geo, mat);
     m.matrixAutoUpdate = false; m.castShadow = this.shadows; m.receiveShadow = false; m.visible = false; // solo existe durante el pase de sombras
